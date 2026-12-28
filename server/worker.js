@@ -244,7 +244,7 @@ export default {
       pathname === '/trigger-mega-quiz';
 
     if (isDynamic) {
-      const targetName = pathname.startsWith('/api/auth/') ? 'global-globe' : 'global-globe-v6';
+      const targetName = pathname.startsWith('/api/auth/') ? 'global-globe' : 'global-globe-v8';
       const id = env.HEXGLOBE_ROOM.idFromName(targetName);
       const stub = env.HEXGLOBE_ROOM.get(id);
 

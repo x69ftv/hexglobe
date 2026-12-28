@@ -119,6 +119,7 @@ uniform vec2 uAtlasSize;
 uniform vec2 uAtlasCell;
 uniform float uAtlasCols;
 uniform float uZoomBlend;
+uniform float uZoomLod;
 uniform float uTime;
 uniform vec3 uLightDir;
 uniform vec3 uAtmo;
@@ -142,10 +143,14 @@ varying float vWave;
 varying float vShields;
 varying float vPreviewMode;
 
-vec2 sphereToEquirectUV(vec3 d) {
+vec3 sampleEarth(vec3 d) {
   float lat = asin(clamp(d.y, -1.0, 1.0));
   float lng = atan(-d.z, d.x);
-  return vec2(fract(lng / 6.28318530718 + 0.5), lat / 3.14159265359 + 0.5);
+  float v = lat / 3.14159265359 + 0.5;
+  float uA = lng / 6.28318530718 + 0.5;
+  float uB = fract(lng / 6.28318530718 + 1.0) + 0.5;
+  float u = fwidth(uA) < fwidth(uB) ? uA : uB;
+  return texture2D(uEarthTex, vec2(u, v)).rgb;
 }
 
 vec3 sampleFlag(float idx, vec2 uv) {
@@ -177,8 +182,8 @@ void main() {
       base = mix(perTile, unified, blend);
     }
   } else {
-    vec3 ec = texture2D(uEarthTex, sphereToEquirectUV(normalize(vCenterDir))).rgb;
-    vec3 ep = texture2D(uEarthTex, sphereToEquirectUV(normalize(vUnitPos))).rgb;
+    vec3 ec = sampleEarth(normalize(vCenterDir));
+    vec3 ep = sampleEarth(normalize(vUnitPos));
     base = mix(ec, ep, 0.35);
     float waterLike = smoothstep(0.04, 0.16, base.b - max(base.r, base.g) * 0.92);
     base = mix(base, vec3(0.32, 0.39, 0.25), waterLike * 0.8);
@@ -186,8 +191,8 @@ void main() {
     float lum = dot(base, vec3(0.299, 0.587, 0.114));
     vec3 themedLand = uLandTint * (0.65 + lum * 0.95);
     base = mix(base, themedLand, clamp(uOceanTint * 0.65, 0.0, 0.62));
-    // Subtle 1.5% hex seam shading
-    base *= mix(1.0, 0.9, smoothstep(0.88, 1.0, edge));
+    // Fade subtle hex seam shading out at full-globe zoom to prevent moire shimmer
+    base *= mix(1.0, 0.9, smoothstep(0.88, 1.0, edge) * (1.0 - uZoomLod));
   }
 
   float diff = max(dot(N, uLightDir), 0.0);
@@ -255,10 +260,14 @@ uniform float uTime;
 varying vec3 vN;
 varying vec3 vW;
 
-vec2 sphereToEquirectUV(vec3 d) {
+vec3 sampleEarthOcean(vec3 d) {
   float lat = asin(clamp(d.y, -1.0, 1.0));
   float lng = atan(-d.z, d.x);
-  return vec2(fract(lng / 6.28318530718 + 0.5), lat / 3.14159265359 + 0.5);
+  float v = lat / 3.14159265359 + 0.5;
+  float uA = lng / 6.28318530718 + 0.5;
+  float uB = fract(lng / 6.28318530718 + 1.0) + 0.5;
+  float u = fwidth(uA) < fwidth(uB) ? uA : uB;
+  return texture2D(uEarthTex, vec2(u, v)).rgb;
 }
 
 void main() {
@@ -266,7 +275,7 @@ void main() {
   vec3 V = normalize(cameraPosition - vW);
   float ndv = max(dot(N, V), 0.0);
 
-  vec3 tex = texture2D(uEarthTex, sphereToEquirectUV(N)).rgb;
+  vec3 tex = sampleEarthOcean(N);
   float lum = dot(tex, vec3(0.25, 0.55, 0.2));
   float shallowFactor = smoothstep(0.06, 0.36, lum);
   vec3 trench = vec3(0.015, 0.06, 0.17);
@@ -287,10 +296,10 @@ void main() {
   float fwLat = max(min(fwidth(gLat), 0.2), 1e-4);
   float lineLat = (1.0 - min(abs(fract(gLat - 0.5) - 0.5) / fwLat, 1.0)) * smoothstep(0.92, 0.78, abs(N.y));
 
+  float uA = phi / 6.28318530718 + 0.5;
+  float uB = fract(phi / 6.28318530718 + 1.0) + 0.5;
   float gLng = phi / (3.14159265 / 12.0);
-  vec2 cs = vec2(cos(phi), sin(phi));
-  float dPhi = length(fwidth(cs));
-  float fwLng = max(min(dPhi * (12.0 / 3.14159265), 0.25), 1e-4);
+  float fwLng = max(min(min(fwidth(uA), fwidth(uB)) * 24.0, 0.25), 1e-4);
   float lineLng = (1.0 - min(abs(fract(gLng - 0.5) - 0.5) / fwLng, 1.0)) * smoothstep(0.82, 0.58, abs(N.y));
 
   float line = max(lineLat, lineLng);

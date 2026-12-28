@@ -118,17 +118,18 @@ void main() {
     return;
   }
   float horizonFade = smoothstep(0.08, 0.22, facing);
-  float zoomFade = 1.0 - smoothstep(uGlobeRadius * 1.75, uGlobeRadius * 2.25, uCameraDist);
+  float zoomFade = 1.0 - smoothstep(uGlobeRadius * 1.35, uGlobeRadius * 1.95, uCameraDist);
   vVis = horizonFade * zoomFade;
   if (vVis < 0.02) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
   }
-  // Oriented flat to the tile's surface tangent plane
-  vec3 upRef = abs(dir.y) > 0.99 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
-  vec3 tangent = normalize(cross(upRef, dir));
-  vec3 bitangent = cross(dir, tangent);
-  vec3 worldPos = aAnchor + (tangent * position.x + bitangent * position.y) * uBaseSize;
+  // Deterministic upright geographic tangent basis (east, north, up)
+  vec3 east = cross(vec3(0.0, 1.0, 0.0), dir);
+  if (dot(east, east) < 1e-6) east = vec3(1.0, 0.0, 0.0);
+  east = normalize(east);
+  vec3 north = normalize(cross(dir, east));
+  vec3 worldPos = aAnchor + (east * position.x + north * position.y) * uBaseSize;
   vec4 clip = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
   if (abs(clip.x) > clip.w * 1.15 || abs(clip.y) > clip.w * 1.15) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -474,6 +475,7 @@ export class GlobeRenderer {
   private fpsFrames = 0;
   private fpsLastReport = performance.now();
   private lastZoomReport = 0;
+  private lastCamDist = -1;
   private bordersEnabled = true;
   private themeReady = false;
   private waveCursor = 0;
@@ -584,13 +586,14 @@ export class GlobeRenderer {
 
     this.clusters = new ClusterManager(opts.land, this.centers, opts.land.avgHexRadius);
 
+    const maxAniso = Math.min(4, this.renderer.capabilities.getMaxAnisotropy());
     const loader = new THREE.TextureLoader();
     const { atlasMeta } = opts.land;
     const flagTex = loader.load(`${import.meta.env.BASE_URL}data/flag-atlas.png`);
     flagTex.minFilter = THREE.LinearMipmapLinearFilter;
     flagTex.magFilter = THREE.LinearFilter;
     flagTex.generateMipmaps = true;
-    flagTex.anisotropy = this.isMobile ? 1 : Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+    flagTex.anisotropy = maxAniso;
     flagTex.colorSpace = THREE.NoColorSpace;
     flagTex.wrapS = THREE.ClampToEdgeWrapping;
     flagTex.wrapT = THREE.ClampToEdgeWrapping;
@@ -599,7 +602,7 @@ export class GlobeRenderer {
     earthTex.minFilter = THREE.LinearMipmapLinearFilter;
     earthTex.magFilter = THREE.LinearFilter;
     earthTex.generateMipmaps = true;
-    earthTex.anisotropy = this.isMobile ? 1 : Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+    earthTex.anisotropy = maxAniso;
     earthTex.colorSpace = THREE.NoColorSpace;
     earthTex.wrapS = THREE.RepeatWrapping;
     earthTex.wrapT = THREE.ClampToEdgeWrapping;
@@ -626,6 +629,7 @@ export class GlobeRenderer {
         uHover: { value: -1 },
         uHoverSmooth: { value: 0 },
         uZoomBlend: { value: 0 },
+        uZoomLod: { value: 0 },
         uElevationScale: { value: 1.0 },
         uGapOpacity: { value: 0.85 },
         uAnimEnabled: { value: 1.0 },
@@ -675,21 +679,18 @@ export class GlobeRenderer {
         const spacing = findNearestNeighbor(opts.land, ti, _vecA);
         const hexR = (spacing * R / Math.sqrt(3)) * 0.985;
 
-        _vecC.set(nx, ny, nz); // N
-        if (_vecA.lengthSq() > 0.5) {
-          _vecB.copy(_vecA); // T pointing toward nearest neighbor
-        } else {
-          if (Math.abs(ny) > 0.99) _vecD.set(1, 0, 0);
-          else _vecD.set(0, 1, 0);
-          _vecB.crossVectors(_vecD, _vecC).normalize();
-        }
-        _vecE.crossVectors(_vecC, _vecB).normalize(); // B = N x T
+        // Deterministic geographic orthonormal tangent basis (east, north, up) -> all flags upright to North Pole
+        _vecC.set(nx, ny, nz).normalize(); // up
+        _vecD.set(0, 1, 0);
+        _vecB.crossVectors(_vecD, _vecC); // east = (0,1,0) x up
+        if (_vecB.lengthSq() < 1e-6) _vecB.set(1, 0, 0);
+        _vecB.normalize();
+        _vecE.crossVectors(_vecC, _vecB).normalize(); // north = up x east
 
-        // Scale T & B by exact hexRadius; keep N unit length so instanceMatrix[2] is surface normal
         _vecB.multiplyScalar(hexR);
         _vecE.multiplyScalar(hexR);
         _mat4.makeBasis(_vecB, _vecE, _vecC);
-        _mat4.setPosition(nx * R, ny * R, nz * R);
+        _mat4.setPosition(_vecC.x * R, _vecC.y * R, _vecC.z * R);
         mesh.setMatrixAt(k, _mat4);
         mesh.setColorAt(k, _color);
       }
@@ -723,8 +724,9 @@ export class GlobeRenderer {
     }
     this.disposables.push(baseHexGeo);
 
-    // Clean single-line borders (THREE.LineSegments — zero diagonal struts, zero X-spikes)
-    const countryBorderGeo = buildCleanBorderGeometry(opts.land.borderSegments, R + 0.002 * MAP_SCALE);
+    // Clean single-line borders (THREE.LineSegments — reject any antimeridian/pole-to-pole chords)
+    const maxSegLen = 2.5 * opts.land.avgHexRadius * R;
+    const countryBorderGeo = buildCleanBorderGeometry(opts.land.borderSegments, R + 0.002 * MAP_SCALE, maxSegLen);
     this.countryBorderMat = new THREE.LineBasicMaterial({
       color: 0x0b1120,
       transparent: true,
@@ -735,7 +737,7 @@ export class GlobeRenderer {
     this.countryBorders.renderOrder = 2;
     this.scene.add(this.countryBorders);
 
-    const provBorderGeo = buildCleanBorderGeometry(opts.land.provinceBorderSegments, R + 0.0018 * MAP_SCALE);
+    const provBorderGeo = buildCleanBorderGeometry(opts.land.provinceBorderSegments, R + 0.0018 * MAP_SCALE, maxSegLen);
     this.provinceBorderMat = new THREE.LineBasicMaterial({
       color: 0x1e293b,
       transparent: true,
@@ -747,8 +749,12 @@ export class GlobeRenderer {
     this.provinceBorders.renderOrder = 1;
     this.scene.add(this.provinceBorders);
 
-    // Individual per-tile numbered shield icons (1..99), flat on tangent plane at 65% of hexRadius
+    // Individual per-tile numbered shield icons (1..99), upright & flat on tangent plane at 65% of hexRadius
     const shieldAtlasTex = buildNumberedShieldAtlas();
+    shieldAtlasTex.generateMipmaps = true;
+    shieldAtlasTex.minFilter = THREE.LinearMipmapLinearFilter;
+    shieldAtlasTex.magFilter = THREE.LinearFilter;
+    shieldAtlasTex.anisotropy = maxAniso;
     const shieldGeo = new THREE.PlaneGeometry(1, 1);
     this.shieldAnchors = new Float32Array(this.shieldIconCap * 3);
     this.shieldLevels = new Float32Array(this.shieldIconCap);
@@ -1120,6 +1126,14 @@ export class GlobeRenderer {
     }
 
     const dist = this.camera.position.length();
+    // Dynamic depth planes restore full z-buffer precision when zoomed out without close-zoom clipping
+    if (Math.abs(dist - this.lastCamDist) > 1e-4) {
+      this.lastCamDist = dist;
+      const altitude = Math.max(0.02, dist - R);
+      this.camera.near = Math.max(0.01, altitude * 0.15);
+      this.camera.far = dist + R * 2.5;
+      this.camera.updateProjectionMatrix();
+    }
     this.controls.rotateSpeed = THREE.MathUtils.clamp(((dist - R) / R) * 0.24, 0.008, 0.65);
     this.controls.update(dt);
     this.camDir.copy(this.camera.position).normalize();
@@ -1168,9 +1182,10 @@ export class GlobeRenderer {
     else if (this.unificationMode === 'per-tile') zoomBlend = 0;
     else zoomBlend = THREE.MathUtils.smoothstep(dist, R * 1.28, R * 1.95);
     this.tileMat.uniforms.uZoomBlend.value = zoomBlend;
+    this.tileMat.uniforms.uZoomLod.value = THREE.MathUtils.smoothstep(dist, R * 1.55, R * 2.35);
 
     if (this.bordersEnabled) {
-      const provOp = (1.0 - THREE.MathUtils.smoothstep(dist, R * 1.2, R * 1.78)) * 0.42;
+      const provOp = (1.0 - THREE.MathUtils.smoothstep(dist, R * 1.18, R * 1.7)) * 0.42;
       this.provinceBorderMat.opacity = provOp;
       this.provinceBorders.visible = provOp > 0.01;
     }
@@ -1371,17 +1386,27 @@ export class GlobeRenderer {
   }
 }
 
-function buildCleanBorderGeometry(segs: Float32Array, radius: number): THREE.BufferGeometry {
-  const pos = new Float32Array((segs.length / 4) * 6);
-  const p = [0, 0, 0];
-  for (let i = 0, o = 0; i < segs.length; i += 4, o += 6) {
-    latLngToVec3(segs[i], segs[i + 1], radius, p);
-    pos[o] = p[0]; pos[o + 1] = p[1]; pos[o + 2] = p[2];
-    latLngToVec3(segs[i + 2], segs[i + 3], radius, p);
-    pos[o + 3] = p[0]; pos[o + 4] = p[1]; pos[o + 5] = p[2];
+function buildCleanBorderGeometry(segs: Float32Array, radius: number, maxSegLen: number): THREE.BufferGeometry {
+  const valid: number[] = [];
+  const p1 = [0, 0, 0];
+  const p2 = [0, 0, 0];
+  const maxD2 = maxSegLen * maxSegLen;
+  for (let i = 0; i < segs.length; i += 4) {
+    latLngToVec3(segs[i], segs[i + 1], radius, p1);
+    latLngToVec3(segs[i + 2], segs[i + 3], radius, p2);
+    const dx = p2[0] - p1[0];
+    const dy = p2[1] - p1[1];
+    const dz = p2[2] - p1[2];
+    const d2 = dx * dx + dy * dy + dz * dz;
+    // Reject antimeridian (+/-180) wrap-around edges, pole-to-pole chords, and degenerate lines
+    if (d2 > maxD2 || d2 < 1e-12) continue;
+    valid.push(p1[0], p1[1], p1[2], p2[0], p2[1], p2[2]);
   }
+  const pos = new Float32Array(valid);
+  const emittedVertices = pos.length / 3;
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setDrawRange(0, emittedVertices);
   return geo;
 }
 
