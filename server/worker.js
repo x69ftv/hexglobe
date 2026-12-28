@@ -1,0 +1,1116 @@
+/**
+ * Hexglobe — Cloudflare Workers + SQLite Durable Object Entry Point
+ *
+ * Runs cleanly on the $0 Cloudflare Workers Free tier (`new_sqlite_classes`).
+ * - Outer Worker routes `/ws`, `/api/*`, `/status`, `/health`, and `/trigger-mega-quiz`
+ *   to the single global Durable Object `HEXGLOBE_ROOM` (`idFromName("global-globe")`).
+ * - All other routes are served from `env.ASSETS` (`./dist`) with SPA fallback.
+ * - Multi-MB static datasets (`land-hexes.json`, `flag-atlas.json`, `quiz-questions.json`)
+ *   are fetched lazily from `env.ASSETS` so the Worker bundle itself stays tiny.
+ * - Accounts, sessions, and world snapshots persist permanently inside `this.ctx.storage.sql`.
+ */
+import { DurableObject } from 'cloudflare:workers';
+import {
+  COLLAPSE_COOLDOWN_MS,
+  FORMABLES,
+  FORMABLE_BY_ID,
+  buildFormableTileSets,
+  evaluateFormableProgress,
+  isAllowedStart,
+} from '../shared/formables.js';
+
+const SAVE_SHIELD_INTERVAL_MS = 20_000;
+const MAX_TILE_SHIELDS = 8;
+const PROVINCE_COOLDOWN_MS = 300_000;
+const RATE_LIMIT_MAX = 35;
+const RATE_LIMIT_WINDOW_MS = 1000;
+const CHAT_COOLDOWN_MS = 2000;
+const CHAT_MAX_HISTORY = 100;
+const GUEST_MAX_TROOPS = 40;
+const AUTH_MAX_TROOPS = 120;
+const VPN_CACHE_TTL_MS = 15 * 60_000;
+const ABILITY_POOL = ['bomb', 'fill', 'shield', 'shield', 'spear', 'overcharge'];
+
+const DATACENTER_ASN_RE =
+  /\b(amazon|aws|google\s*cloud|microsoft|azure|digitalocean|linode|akamai\s*connected|vultr|ovh|hetzner|choopa|m247|nordvpn|expressvpn|surfshark|mullvad|proton|private\s*internet|oracle\s*cloud|contabo|leaseweb|datacamp|tzulo|hosting|datacenter|vpn|proxy)\b/i;
+
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+};
+
+// ---------------------------------------------------------------------------
+// Helpers: RLE & Web Crypto PBKDF2-SHA256 Auth
+// ---------------------------------------------------------------------------
+function encodeUint16Rle(arr) {
+  const n = arr.length;
+  if (n === 0) return '';
+  const parts = [];
+  let cur = arr[0];
+  let run = 1;
+  for (let i = 1; i < n; i++) {
+    const v = arr[i];
+    if (v === cur) run++;
+    else {
+      parts.push(run > 1 ? `${cur}:${run}` : String(cur));
+      cur = v;
+      run = 1;
+    }
+  }
+  parts.push(run > 1 ? `${cur}:${run}` : String(cur));
+  return parts.join(',');
+}
+
+function decodeUint16RleInto(rle, target) {
+  if (!rle || typeof rle !== 'string') return;
+  let pos = 0;
+  const max = target.length;
+  const parts = rle.split(',');
+  for (let i = 0; i < parts.length && pos < max; i++) {
+    const p = parts[i];
+    if (!p) continue;
+    const colon = p.indexOf(':');
+    if (colon === -1) {
+      target[pos++] = Number(p) || 0;
+    } else {
+      const val = Number(p.slice(0, colon)) || 0;
+      const run = Number(p.slice(colon + 1)) || 0;
+      const end = Math.min(max, pos + run);
+      while (pos < end) target[pos++] = val;
+    }
+  }
+}
+
+function bytesToHex(bytes) {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0');
+  return out;
+}
+
+function hexToBytes(hex) {
+  const len = Math.floor(hex.length / 2);
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16) || 0;
+  return out;
+}
+
+function randomHex(byteLen) {
+  const bytes = new Uint8Array(byteLen);
+  crypto.getRandomValues(bytes);
+  return bytesToHex(bytes);
+}
+
+async function hashPassword(password, saltHex) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey('raw', enc.encode(String(password)), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: hexToBytes(saltHex), iterations: 100_000, hash: 'SHA-256' },
+    key,
+    256,
+  );
+  return bytesToHex(new Uint8Array(bits));
+}
+
+async function verifyPassword(password, saltHex, expectedHex) {
+  const actualHex = await hashPassword(password, saltHex);
+  const a = hexToBytes(actualHex);
+  const b = hexToBytes(expectedHex);
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+function normalizeIp(raw) {
+  if (!raw) return 'unknown';
+  let ip = String(raw).split(',')[0].trim();
+  if (ip.startsWith('::ffff:')) ip = ip.slice(7);
+  return ip;
+}
+
+function getClientIp(request) {
+  const cfIp = request.headers.get('CF-Connecting-IP');
+  if (cfIp) return normalizeIp(cfIp);
+  const xff = request.headers.get('x-forwarded-for');
+  if (xff) return normalizeIp(xff);
+  const realIp = request.headers.get('x-real-ip');
+  if (realIp) return normalizeIp(realIp);
+  return '127.0.0.1';
+}
+
+function isLocalIp(ip) {
+  return ip === '127.0.0.1' || ip === '::1' || ip === 'localhost' || ip === '';
+}
+
+function hasProxyHeaders(request) {
+  return Boolean(
+    request.headers.get('via') ||
+    request.headers.get('x-proxy-id') ||
+    request.headers.get('forwarded'),
+  );
+}
+
+function jsonResponse(payload, status = 200) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS },
+  });
+}
+
+function hasFileExtension(pathname) {
+  const last = pathname.split('/').pop() || '';
+  return last.includes('.');
+}
+
+// ---------------------------------------------------------------------------
+// Outer Cloudflare Worker Router
+// ---------------------------------------------------------------------------
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const { pathname } = url;
+
+    const isDynamic =
+      pathname === '/ws' ||
+      pathname.startsWith('/api/') ||
+      pathname === '/status' ||
+      pathname === '/health' ||
+      pathname === '/trigger-mega-quiz';
+
+    if (isDynamic) {
+      const id = env.HEXGLOBE_ROOM.idFromName('global-globe');
+      const stub = env.HEXGLOBE_ROOM.get(id);
+
+      // Forward Cloudflare ASN/org metadata to the Durable Object for VPN/datacenter checks.
+      const headers = new Headers(request.headers);
+      if (request.cf?.asn) headers.set('x-cf-asn', String(request.cf.asn));
+      if (request.cf?.asOrganization) headers.set('x-cf-as-org', String(request.cf.asOrganization));
+
+      const forwarded = new Request(request, { headers });
+      return stub.fetch(forwarded);
+    }
+
+    // Serve static files from `./dist` via Workers Assets binding with SPA fallback.
+    const assetRes = await env.ASSETS.fetch(request);
+    if (assetRes.status === 404 && (request.method === 'GET' || request.method === 'HEAD') && !hasFileExtension(pathname)) {
+      return env.ASSETS.fetch(new Request(new URL('/index.html', request.url), request));
+    }
+    return assetRes;
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Single Global SQLite-Backed Durable Object
+// ---------------------------------------------------------------------------
+export class HexglobeRoom extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.ctx = ctx;
+    this.env = env;
+    this.sql = ctx.storage.sql;
+
+    // Initialize permanent SQLite schema for accounts, sessions, and world snapshot.
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS accounts (
+        username_lower TEXT PRIMARY KEY,
+        username TEXT NOT NULL,
+        salt TEXT NOT NULL,
+        hash TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sessions (
+        token TEXT PRIMARY KEY,
+        username_lower TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS world_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+    `);
+
+    // Runtime world state (loaded lazily from env.ASSETS + SQLite)
+    this.initPromise = null;
+    this.initialized = false;
+    this.tileCount = 0;
+    this.countryCount = 0;
+    this.countries = [];
+    this.provinces = [];
+    this.provinceIndices = [];
+    this.quizBank = [];
+    this.formableAtlasById = new Map();
+    this.formableTileSets = new Map();
+
+    this.board = new Uint16Array(0);
+    this.shields = new Uint8Array(0);
+    this.counts = new Int32Array(0);
+    this.provTiles = [];
+    this.provCounts = [];
+    this.provOwner = new Int32Array(0);
+    this.provCooldownUntil = new Float64Array(0);
+    this.activeFormations = new Map();
+    this.formationCooldowns = new Map();
+    this.contributors = new Map();
+    this.chatHistory = [];
+    this.chatSeq = 1;
+    this.totalClaimed = 0;
+    this.dirty = false;
+
+    // Connections & anti-cheat
+    this.clients = new Map(); // WebSocket -> meta
+    this.activeIpSessions = new Map(); // ip -> WebSocket
+    this.vpnCache = new Map(); // ip -> { blocked, reason, expiresAt }
+    this.nextClientId = 1;
+
+    // Mega Quiz state
+    this.activeMega = null;
+    this.megaSeq = 1;
+  }
+
+  async ensureInitialized() {
+    if (this.initialized) return;
+    if (!this.initPromise) {
+      this.initPromise = this._loadWorldData().catch((err) => {
+        this.initPromise = null;
+        throw err;
+      });
+    }
+    await this.initPromise;
+  }
+
+  async _fetchAssetJson(path, fallback) {
+    try {
+      const res = await this.env.ASSETS.fetch(new Request(`https://assets.local${path}`));
+      if (res.ok) return await res.json();
+    } catch { /* ignore */ }
+    return fallback;
+  }
+
+  async _loadWorldData() {
+    const [landData, atlasData, quizBank] = await Promise.all([
+      this._fetchAssetJson('/data/land-hexes.json', null),
+      this._fetchAssetJson('/data/flag-atlas.json', { formables: [] }),
+      this._fetchAssetJson('/data/quiz-questions.json', []),
+    ]);
+    if (!landData || !Array.isArray(landData.cells)) {
+      throw new Error('Failed to load /data/land-hexes.json from ASSETS binding');
+    }
+
+    this.countries = landData.countries || [];
+    this.provinces = landData.provinces || [];
+    this.provinceIndices = landData.provinceIndices || [];
+    this.tileCount = landData.cells.length;
+    this.countryCount = this.countries.length;
+    this.quizBank = Array.isArray(quizBank) ? quizBank : [];
+    this.formableAtlasById = new Map((atlasData?.formables ?? []).map((f) => [f.id, f]));
+    this.formableTileSets = buildFormableTileSets(landData);
+
+    this.board = new Uint16Array(this.tileCount);
+    this.shields = new Uint8Array(this.tileCount);
+    this.counts = new Int32Array(this.countryCount + 1);
+    this.provTiles = Array.from({ length: this.provinces.length }, () => []);
+    this.provCounts = Array.from({ length: this.provinces.length }, () => new Map());
+    this.provOwner = new Int32Array(this.provinces.length);
+    this.provCooldownUntil = new Float64Array(this.provinces.length);
+
+    for (let i = 0; i < this.tileCount; i++) {
+      const pi = this.provinceIndices[i];
+      if (pi !== undefined && pi < this.provTiles.length) this.provTiles[pi].push(i);
+    }
+
+    // Restore persisted board, shields, and active formations from SQLite.
+    this._loadStateFromSql();
+    this._rebuildCounts();
+    this.initialized = true;
+  }
+
+  _loadStateFromSql() {
+    try {
+      const rows = this.sql.exec('SELECT key, value FROM world_state').toArray();
+      for (const row of rows) {
+        if (row.key === 'owners_rle') decodeUint16RleInto(row.value, this.board);
+        else if (row.key === 'shields_rle') decodeUint16RleInto(row.value, this.shields);
+        else if (row.key === 'formations') {
+          const parsed = JSON.parse(row.value);
+          this.activeFormations.clear();
+          for (const [k, v] of Object.entries(parsed || {})) {
+            this.activeFormations.set(Number(k), v);
+          }
+        }
+      }
+    } catch { /* fresh DB */ }
+  }
+
+  _saveStateToSql(force = false) {
+    if (!this.initialized || (!this.dirty && !force)) return;
+    try {
+      const ownersRle = encodeUint16Rle(this.board);
+      const shieldsRle = encodeUint16Rle(this.shields);
+      const formationsObj = {};
+      for (const [cid, fm] of this.activeFormations.entries()) formationsObj[cid] = fm;
+      const formationsJson = JSON.stringify(formationsObj);
+
+      this.sql.exec(
+        'INSERT INTO world_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        'owners_rle',
+        ownersRle,
+      );
+      this.sql.exec(
+        'INSERT INTO world_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        'shields_rle',
+        shieldsRle,
+      );
+      this.sql.exec(
+        'INSERT INTO world_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        'formations',
+        formationsJson,
+      );
+      this.dirty = false;
+    } catch { /* ignore transient write error */ }
+  }
+
+  _rebuildCounts() {
+    this.counts.fill(0);
+    this.provOwner.fill(0);
+    for (const m of this.provCounts) m.clear();
+    this.totalClaimed = 0;
+    for (let i = 0; i < this.tileCount; i++) {
+      const c = this.board[i];
+      if (c > 0 && c <= this.countryCount) {
+        this.counts[c]++;
+        this.totalClaimed++;
+        const pi = this.provinceIndices[i];
+        if (pi !== undefined && pi < this.provCounts.length) {
+          const m = this.provCounts[pi];
+          m.set(c, (m.get(c) ?? 0) + 1);
+        }
+      } else {
+        this.board[i] = 0;
+        this.shields[i] = 0;
+      }
+    }
+    for (let p = 0; p < this.provCounts.length; p++) {
+      const m = this.provCounts[p];
+      if (m.size === 1) {
+        const [cid, cnt] = m.entries().next().value;
+        if (cnt === this.provTiles[p].length) this.provOwner[p] = cid;
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Anti-Cheat: Proxy headers, Cloudflare ASN org, cached ip-api.com
+  // -------------------------------------------------------------------------
+  async _checkVpnOrProxy(request, ip) {
+    if (isLocalIp(ip)) return { blocked: false };
+    if (hasProxyHeaders(request)) {
+      return { blocked: true, reason: 'VPNs and proxies are not allowed' };
+    }
+    const asOrg = request.headers.get('x-cf-as-org') || '';
+    if (asOrg && DATACENTER_ASN_RE.test(asOrg)) {
+      return { blocked: true, reason: 'VPNs and proxies are not allowed' };
+    }
+
+    const now = Date.now();
+    const cached = this.vpnCache.get(ip);
+    if (cached && cached.expiresAt > now) {
+      return cached.blocked ? { blocked: true, reason: cached.reason } : { blocked: false };
+    }
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2500);
+      const res = await fetch(`http://ip-api.com/json/${encodeURIComponent(ip)}?fields=status,proxy,hosting`, {
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (res.ok) {
+        const data = await res.json();
+        const blocked = data.status === 'success' && Boolean(data.proxy || data.hosting);
+        const entry = {
+          blocked,
+          reason: blocked ? 'VPNs and proxies are not allowed' : null,
+          expiresAt: now + VPN_CACHE_TTL_MS,
+        };
+        this.vpnCache.set(ip, entry);
+        if (blocked) return { blocked: true, reason: entry.reason };
+      }
+    } catch {
+      // Fail open on external API timeout or rate-limit.
+    }
+    return { blocked: false };
+  }
+
+  // -------------------------------------------------------------------------
+  // SQLite Account Helpers
+  // -------------------------------------------------------------------------
+  _getUserByToken(token) {
+    if (!token || typeof token !== 'string') return null;
+    const rows = this.sql
+      .exec(
+        'SELECT a.username, a.username_lower FROM sessions s JOIN accounts a ON s.username_lower = a.username_lower WHERE s.token = ? LIMIT 1',
+        token,
+      )
+      .toArray();
+    return rows[0] ?? null;
+  }
+
+  _createSessionToken(userLower) {
+    const token = randomHex(24);
+    this.sql.exec(
+      'INSERT INTO sessions (token, username_lower, created_at) VALUES (?, ?, ?)',
+      token,
+      userLower,
+      Date.now(),
+    );
+    return token;
+  }
+
+  // -------------------------------------------------------------------------
+  // Broadcast & Leaderboard Helpers
+  // -------------------------------------------------------------------------
+  _broadcast(payload, exclude = null) {
+    const raw = JSON.stringify(payload);
+    for (const [sock] of this.clients.entries()) {
+      if (sock === exclude) continue;
+      try { sock.send(raw); } catch { /* closed */ }
+    }
+  }
+
+  _topLeaderboard(limit = 5) {
+    const list = [];
+    for (let c = 1; c <= this.countryCount; c++) {
+      if (this.counts[c] > 0) list.push({ countryId: c, count: this.counts[c] });
+    }
+    list.sort((a, b) => b.count - a.count);
+    return list.slice(0, limit);
+  }
+
+  _topContributors(limit = 8) {
+    return Array.from(this.contributors.values()).sort((a, b) => b.clicks - a.clicks).slice(0, limit);
+  }
+
+  _recordContrib(c, n = 1) {
+    const prev = this.contributors.get(c);
+    if (prev) prev.clicks += n;
+    else this.contributors.set(c, { countryId: c, clicks: n });
+  }
+
+  _broadcastPresence() {
+    this._broadcast({
+      t: 'presence',
+      online: this.clients.size,
+      top: this._topLeaderboard(5),
+      contributors: this._topContributors(8),
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Gameplay: Tile Claims, Hit-Based Shields, Formables & Collapse
+  // -------------------------------------------------------------------------
+  _checkCollapseForCountry(cid) {
+    const active = this.activeFormations.get(cid);
+    if (!active) return;
+    const def = FORMABLE_BY_ID.get(active.formableId);
+    if (!def) return;
+    const ev = evaluateFormableProgress(def, this.formableTileSets.get(def.id), cid, this.board, active.controlledKeys);
+    active.controlledKeys = ev.controlledKeys;
+    if (ev.shouldCollapse) {
+      this.activeFormations.delete(cid);
+      this.dirty = true;
+      const cdUntil = Date.now() + COLLAPSE_COOLDOWN_MS;
+      this.formationCooldowns.set(`${cid}:${def.id}`, cdUntil);
+      const orig = this.countries[cid - 1];
+      this._broadcast({
+        t: 'formation_collapsed',
+        countryId: cid,
+        formableId: def.id,
+        empireName: def.name,
+        originalName: orig?.name ?? 'Homeland',
+        cooldownUntil: cdUntil,
+      });
+    }
+  }
+
+  _hitOrClaimTile(i, c) {
+    if (i < 0 || i >= this.tileCount || c < 1 || c > this.countryCount) return { kind: 'invalid' };
+    const prev = this.board[i];
+    if (prev > 0 && prev !== c && this.shields[i] > 0) {
+      this.shields[i]--;
+      this.dirty = true;
+      return { kind: 'shield_hit', remaining: this.shields[i] };
+    }
+    if (prev !== c) {
+      if (prev > 0) this.counts[prev]--;
+      else this.totalClaimed++;
+      this.counts[c]++;
+      this.board[i] = c;
+      this.dirty = true;
+
+      const pi = this.provinceIndices[i];
+      if (pi !== undefined && pi < this.provCounts.length) {
+        const m = this.provCounts[pi];
+        if (prev > 0) {
+          const pc = (m.get(prev) ?? 1) - 1;
+          if (pc <= 0) m.delete(prev);
+          else m.set(prev, pc);
+        }
+        const nc = (m.get(c) ?? 0) + 1;
+        m.set(c, nc);
+        const tiles = this.provTiles[pi];
+        if (tiles.length > 0 && nc === tiles.length) {
+          if (this.provOwner[pi] !== c) {
+            this.provOwner[pi] = c;
+            const now = Date.now();
+            if (now >= this.provCooldownUntil[pi]) {
+              this.provCooldownUntil[pi] = now + PROVINCE_COOLDOWN_MS;
+              const pDef = this.provinces[pi];
+              const bonusTokens = Math.max(8, Math.min(45, Math.round(tiles.length * (pDef?.avgValue ?? 1) * 0.65)));
+              for (const ti of tiles) {
+                if (this.board[ti] === c && this.shields[ti] < MAX_TILE_SHIELDS) {
+                  this.shields[ti] = Math.min(MAX_TILE_SHIELDS, this.shields[ti] + 2);
+                }
+              }
+              this._broadcast({ t: 'province_conquered', provId: pi, name: pDef?.name ?? 'Province', c, bonusTokens, tiles });
+            }
+          }
+        } else if (this.provOwner[pi] === prev && prev !== c) {
+          this.provOwner[pi] = 0;
+        }
+      }
+
+      if (prev > 0) this._checkCollapseForCountry(prev);
+    }
+    this._recordContrib(c, 1);
+    return { kind: 'claimed' };
+  }
+
+  _runShieldSupplyDrop() {
+    if (this.totalClaimed < 5) return;
+    const claimedProvs = [];
+    for (let p = 0; p < this.provTiles.length; p++) {
+      const tiles = this.provTiles[p];
+      for (let k = 0; k < tiles.length; k++) {
+        const ti = tiles[k];
+        if (this.board[ti] > 0 && this.shields[ti] < MAX_TILE_SHIELDS) {
+          claimedProvs.push(ti);
+          break;
+        }
+      }
+    }
+    if (!claimedProvs.length) return;
+    const drops = Math.min(claimedProvs.length, 2 + ((Math.random() * 3) | 0));
+    const updates = [];
+    for (let d = 0; d < drops; d++) {
+      const pick = (Math.random() * claimedProvs.length) | 0;
+      const ti = claimedProvs.splice(pick, 1)[0];
+      const add = 1 + (Math.random() < 0.45 ? 1 : 0);
+      this.shields[ti] = Math.min(MAX_TILE_SHIELDS, this.shields[ti] + add);
+      updates.push([ti, this.shields[ti]]);
+      this.dirty = true;
+    }
+    if (updates.length) this._broadcast({ t: 'shield_spawn', updates });
+  }
+
+  // -------------------------------------------------------------------------
+  // Durable Object Alarm: Periodic SQLite Flush & Shield Supply Drops
+  // -------------------------------------------------------------------------
+  async alarm() {
+    await this.ensureInitialized();
+    this._runShieldSupplyDrop();
+    this._saveStateToSql(false);
+    if (this.clients.size > 0) {
+      this._broadcastPresence();
+      await this.ctx.storage.setAlarm(Date.now() + SAVE_SHIELD_INTERVAL_MS);
+    }
+  }
+
+  async _ensureAlarmScheduled() {
+    const existing = await this.ctx.storage.getAlarm();
+    if (!existing) await this.ctx.storage.setAlarm(Date.now() + SAVE_SHIELD_INTERVAL_MS);
+  }
+
+  // -------------------------------------------------------------------------
+  // Mega Quiz Engine
+  // -------------------------------------------------------------------------
+  _pickRandomQuizReward() {
+    if (Math.random() < 0.78) {
+      return { kind: 'ability', ability: ABILITY_POOL[(Math.random() * ABILITY_POOL.length) | 0] };
+    }
+    return { kind: 'tokens', amount: 55 };
+  }
+
+  _pickRandomQuizProvince() {
+    if (!this.provinces.length) return null;
+    const p = this.provinces[(Math.random() * this.provinces.length) | 0];
+    return { id: p.id, name: p.name, lat: p.lat ?? 30, lng: p.lng ?? 15 };
+  }
+
+  _pickFiveQuestions() {
+    if (this.quizBank.length <= 5) return this.quizBank.slice();
+    const copy = this.quizBank.slice();
+    for (let i = copy.length - 1; i > 0; i--) {
+      const j = (Math.random() * (i + 1)) | 0;
+      [copy[i], copy[j]] = [copy[j], copy[i]];
+    }
+    return copy.slice(0, 5);
+  }
+
+  _startMegaQuiz(countdownMs = 15_000, questionMs = 10_000) {
+    if (this.activeMega || this.quizBank.length === 0) return false;
+    const cd = Math.max(500, Math.min(30_000, Number(countdownMs) || 15_000));
+    const qd = Math.max(800, Math.min(20_000, Number(questionMs) || 10_000));
+    const eventId = `mega-${this.megaSeq++}`;
+    const questions = this._pickFiveQuestions();
+    const quizProvince = this._pickRandomQuizProvince();
+    const startsAt = Date.now() + cd;
+    this.activeMega = {
+      eventId,
+      questions,
+      quizProvince,
+      qIdx: -1,
+      questionMs: qd,
+      startsAt,
+      participants: new Map(),
+      timer: null,
+    };
+    this._broadcast({ t: 'mega_countdown', eventId, startsAt, countdownMs: cd, total: questions.length, province: quizProvince });
+    this.activeMega.timer = setTimeout(() => this._advanceMegaQuestion(), cd);
+    return true;
+  }
+
+  _advanceMegaQuestion() {
+    if (!this.activeMega) return;
+    this.activeMega.qIdx++;
+    if (this.activeMega.qIdx >= this.activeMega.questions.length) {
+      this._finishMegaQuiz();
+      return;
+    }
+    const q = this.activeMega.questions[this.activeMega.qIdx];
+    const payload = JSON.stringify({
+      t: 'mega_question',
+      eventId: this.activeMega.eventId,
+      qIdx: this.activeMega.qIdx,
+      total: this.activeMega.questions.length,
+      category: q.category,
+      prompt: q.prompt,
+      flagCode: q.flagCode ?? null,
+      options: q.options,
+      endsAt: Date.now() + this.activeMega.questionMs,
+      durationMs: this.activeMega.questionMs,
+      province: this.activeMega.quizProvince,
+    });
+    for (const p of this.activeMega.participants.values()) {
+      try { p.socket.send(payload); } catch { /* closed */ }
+    }
+    this.activeMega.timer = setTimeout(() => this._advanceMegaQuestion(), this.activeMega.questionMs);
+  }
+
+  _finishMegaQuiz() {
+    if (!this.activeMega) return;
+    const ev = this.activeMega;
+    if (ev.timer) clearTimeout(ev.timer);
+    const standings = Array.from(ev.participants.values())
+      .map((p) => ({ id: p.clientId, name: p.name, countryId: p.countryId, score: p.score }))
+      .sort((a, b) => b.score - a.score);
+    const maxScore = standings[0]?.score ?? 0;
+    const winners = maxScore > 0 ? standings.filter((s) => s.score === maxScore) : [];
+    const winMultiplier = winners.length === 1 ? 3 : winners.length >= 2 ? 2 : 0;
+
+    for (const p of ev.participants.values()) {
+      const isWinner = maxScore > 0 && p.score === maxScore;
+      const rewardMultiplier = isWinner ? winMultiplier : 0;
+      const rewards = [];
+      for (let r = 0; r < rewardMultiplier; r++) rewards.push(this._pickRandomQuizReward());
+      try {
+        p.socket.send(JSON.stringify({
+          t: 'mega_results',
+          eventId: ev.eventId,
+          standings: standings.slice(0, 10),
+          winnerCount: winners.length,
+          maxScore,
+          myScore: p.score,
+          isTie: winners.length >= 2,
+          rewardMultiplier,
+          rewards,
+        }));
+      } catch { /* closed */ }
+    }
+    this.activeMega = null;
+  }
+
+  // -------------------------------------------------------------------------
+  // Durable Object Fetch Handler (HTTP + WebSocket Upgrade)
+  // -------------------------------------------------------------------------
+  async fetch(request) {
+    if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
+
+    await this.ensureInitialized();
+    const url = new URL(request.url);
+    const { pathname } = url;
+    const ip = getClientIp(request);
+
+    if (pathname === '/status' || pathname === '/health') {
+      return jsonResponse({
+        ok: true,
+        runtime: 'cloudflare-worker',
+        online: this.clients.size,
+        totalClaimed: this.totalClaimed,
+        tileCount: this.tileCount,
+        countries: this.countryCount,
+        provinces: this.provinces.length,
+        formables: FORMABLES.length,
+        activeFormations: this.activeFormations.size,
+        chatCount: this.chatHistory.length,
+        top: this._topLeaderboard(5),
+        contributors: this._topContributors(8),
+        megaActive: !!this.activeMega,
+      });
+    }
+
+    if (pathname.startsWith('/api/auth/')) {
+      const vpn = await this._checkVpnOrProxy(request, ip);
+      if (vpn.blocked) return jsonResponse({ ok: false, error: vpn.reason }, 403);
+
+      if (request.method === 'POST' && pathname === '/api/auth/register') {
+        const body = await request.json().catch(() => ({}));
+        const username = String(body.username ?? '').trim();
+        const password = String(body.password ?? '');
+        if (!/^[a-zA-Z0-9_-]{3,20}$/.test(username)) {
+          return jsonResponse({ ok: false, error: 'Username must be 3–20 letters, numbers, _ or -.' }, 400);
+        }
+        if (password.length < 6) {
+          return jsonResponse({ ok: false, error: 'Password must be at least 6 characters.' }, 400);
+        }
+        const key = username.toLowerCase();
+        const existing = this.sql.exec('SELECT 1 FROM accounts WHERE username_lower = ? LIMIT 1', key).toArray();
+        if (existing.length > 0) return jsonResponse({ ok: false, error: 'Username is already taken.' }, 409);
+
+        const salt = randomHex(16);
+        const hash = await hashPassword(password, salt);
+        this.sql.exec(
+          'INSERT INTO accounts (username_lower, username, salt, hash, created_at) VALUES (?, ?, ?, ?, ?)',
+          key,
+          username,
+          salt,
+          hash,
+          Date.now(),
+        );
+        const token = this._createSessionToken(key);
+        return jsonResponse({ ok: true, token, username }, 201);
+      }
+
+      if (request.method === 'POST' && pathname === '/api/auth/login') {
+        const body = await request.json().catch(() => ({}));
+        const username = String(body.username ?? '').trim();
+        const password = String(body.password ?? '');
+        const key = username.toLowerCase();
+        const rows = this.sql
+          .exec('SELECT username, salt, hash FROM accounts WHERE username_lower = ? LIMIT 1', key)
+          .toArray();
+        const user = rows[0];
+        if (!user || !(await verifyPassword(password, user.salt, user.hash))) {
+          return jsonResponse({ ok: false, error: 'Invalid username or password.' }, 401);
+        }
+        const token = this._createSessionToken(key);
+        return jsonResponse({ ok: true, token, username: user.username });
+      }
+
+      if (request.method === 'GET' && pathname === '/api/auth/me') {
+        const auth = request.headers.get('authorization') || '';
+        const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+        const user = this._getUserByToken(token);
+        if (!user) return jsonResponse({ ok: false, error: 'Not signed in.' }, 401);
+        return jsonResponse({ ok: true, username: user.username });
+      }
+
+      if (request.method === 'POST' && pathname === '/api/auth/logout') {
+        const auth = request.headers.get('authorization') || '';
+        const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+        if (token) this.sql.exec('DELETE FROM sessions WHERE token = ?', token);
+        return jsonResponse({ ok: true });
+      }
+    }
+
+    if (request.method === 'POST' && pathname === '/trigger-mega-quiz') {
+      const opts = await request.json().catch(() => ({}));
+      const started = this._startMegaQuiz(opts.countdownMs, opts.questionMs);
+      return jsonResponse({ started, eventId: this.activeMega?.eventId ?? null });
+    }
+
+    if (pathname === '/ws') {
+      if (request.headers.get('Upgrade') !== 'websocket') {
+        return new Response('Expected WebSocket upgrade', { status: 426 });
+      }
+      return this._handleWebSocket(request, ip);
+    }
+
+    return new Response('Not found', { status: 404 });
+  }
+
+  async _handleWebSocket(request, ip) {
+    const pair = new WebSocketPair();
+    const client = pair[0];
+    const server = pair[1];
+    server.accept();
+
+    // 1. Single-session IP lock
+    if (this.activeIpSessions.has(ip)) {
+      server.send(JSON.stringify({
+        t: 'blocked',
+        code: 'ip_limit',
+        message: 'Only 1 browser/session allowed per IP',
+      }));
+      server.close(4002, 'Only 1 browser/session allowed per IP');
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    this.activeIpSessions.set(ip, server);
+
+    // 2. VPN / Proxy / Datacenter ASN blocker (127.0.0.1 / ::1 exempt)
+    const vpn = await this._checkVpnOrProxy(request, ip);
+    if (vpn.blocked) {
+      if (this.activeIpSessions.get(ip) === server) this.activeIpSessions.delete(ip);
+      try {
+        server.send(JSON.stringify({ t: 'blocked', code: 'vpn_blocked', message: vpn.reason }));
+        server.close(4003, vpn.reason);
+      } catch { /* ignore */ }
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    const clientId = `p${this.nextClientId++}`;
+    const defaultGuest = `guest_${Math.floor(10000 + Math.random() * 90000)}`;
+    const meta = {
+      id: clientId,
+      ip,
+      isGuest: true,
+      username: defaultGuest,
+      maxTroops: GUEST_MAX_TROOPS,
+      troops: GUEST_MAX_TROOPS,
+      lastTroopAt: Date.now(),
+      lastChatAt: 0,
+      timestamps: [],
+    };
+    this.clients.set(server, meta);
+
+    const formationsObj = {};
+    for (const [cid, fm] of this.activeFormations.entries()) formationsObj[cid] = fm;
+
+    server.send(JSON.stringify({
+      t: 'snapshot',
+      ownersRle: encodeUint16Rle(this.board),
+      shieldsRle: encodeUint16Rle(this.shields),
+      activeFormations: formationsObj,
+      contributors: this._topContributors(8),
+      online: this.clients.size,
+      totalClaimed: this.totalClaimed,
+    }));
+
+    server.send(JSON.stringify({
+      t: 'auth_state',
+      isGuest: meta.isGuest,
+      username: meta.username,
+      maxTroops: meta.maxTroops,
+    }));
+
+    if (this.chatHistory.length > 0) {
+      server.send(JSON.stringify({ t: 'chat_history', messages: this.chatHistory }));
+    }
+
+    if (this.activeMega && this.activeMega.qIdx === -1) {
+      server.send(JSON.stringify({
+        t: 'mega_countdown',
+        eventId: this.activeMega.eventId,
+        startsAt: this.activeMega.startsAt,
+        countdownMs: Math.max(500, this.activeMega.startsAt - Date.now()),
+        total: this.activeMega.questions.length,
+        province: this.activeMega.quizProvince,
+      }));
+    }
+
+    this._broadcastPresence();
+    void this._ensureAlarmScheduled();
+
+    const cleanup = () => {
+      if (this.activeIpSessions.get(ip) === server) this.activeIpSessions.delete(ip);
+      if (this.activeMega) this.activeMega.participants.delete(meta.id);
+      this.clients.delete(server);
+      this._saveStateToSql(false);
+      this._broadcastPresence();
+    };
+
+    server.addEventListener('message', (event) => this._handleMessage(server, meta, String(event.data)));
+    server.addEventListener('close', cleanup);
+    server.addEventListener('error', cleanup);
+
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  _handleMessage(socket, meta, raw) {
+    let msg;
+    try { msg = JSON.parse(raw); } catch { return; }
+
+    const rechargeTroops = () => {
+      const now = Date.now();
+      const dt = Math.max(0, (now - meta.lastTroopAt) / 1000);
+      meta.lastTroopAt = now;
+      meta.troops = Math.min(meta.maxTroops, meta.troops + dt * 1.35);
+    };
+
+    if (msg.t === 'auth') {
+      const user = this._getUserByToken(msg.token);
+      if (user) {
+        meta.isGuest = false;
+        meta.username = user.username;
+        meta.maxTroops = AUTH_MAX_TROOPS;
+        meta.troops = Math.max(meta.troops, 80);
+      } else {
+        meta.isGuest = true;
+        const requested = String(msg.guestName || '');
+        if (/^guest_\d{5}$/.test(requested)) meta.username = requested;
+        meta.maxTroops = GUEST_MAX_TROOPS;
+        meta.troops = Math.min(meta.troops, GUEST_MAX_TROOPS);
+      }
+      socket.send(JSON.stringify({
+        t: 'auth_state',
+        isGuest: meta.isGuest,
+        username: meta.username,
+        maxTroops: meta.maxTroops,
+      }));
+      return;
+    }
+
+    if (msg.t === 'claim') {
+      const i = msg.i | 0;
+      const c = msg.c | 0;
+      if (i < 0 || i >= this.tileCount || c < 1 || c > this.countryCount) return;
+      const now = Date.now();
+      while (meta.timestamps.length && now - meta.timestamps[0] > RATE_LIMIT_WINDOW_MS) meta.timestamps.shift();
+      if (meta.timestamps.length >= RATE_LIMIT_MAX) return;
+      meta.timestamps.push(now);
+
+      rechargeTroops();
+      if (meta.troops < 1) return;
+      meta.troops = Math.max(0, meta.troops - 1);
+
+      const res = this._hitOrClaimTile(i, c);
+      if (res.kind === 'claimed') this._broadcast({ t: 'claim', i, c }, socket);
+      else if (res.kind === 'shield_hit') this._broadcast({ t: 'shield_hit', i, shields: res.remaining, c });
+    } else if (msg.t === 'form_empire') {
+      const cid = msg.countryId | 0;
+      const formableId = String(msg.formableId || '');
+      const def = FORMABLE_BY_ID.get(formableId);
+      const country = this.countries[cid - 1];
+      if (!def || !country) return;
+      if (!isAllowedStart(def, country.id) && !isAllowedStart(def, country.code)) return;
+      const cdKey = `${cid}:${def.id}`;
+      if ((this.formationCooldowns.get(cdKey) ?? 0) > Date.now()) {
+        socket.send(JSON.stringify({ t: 'formation_error', message: 'Empire is still on collapse cooldown.' }));
+        return;
+      }
+      const ev = evaluateFormableProgress(def, this.formableTileSets.get(def.id), cid, this.board);
+      if (!ev.eligible) {
+        socket.send(JSON.stringify({ t: 'formation_error', message: `Requirements not met (${ev.progressLabel}).` }));
+        return;
+      }
+      const atlasMeta = this.formableAtlasById.get(def.id);
+      const record = {
+        formableId: def.id,
+        name: def.name,
+        color: def.color,
+        atlasIndex: atlasMeta?.atlasIndex ?? country.atlasIndex,
+        formedAt: Date.now(),
+        controlledKeys: ev.controlledKeys,
+      };
+      this.activeFormations.set(cid, record);
+      this.dirty = true;
+      this._saveStateToSql(true);
+      this._broadcast({ t: 'formation_formed', countryId: cid, ...record, byName: meta.username });
+    } else if (msg.t === 'ability_bomb') {
+      const target = msg.target | 0;
+      const c = msg.c | 0;
+      const tiles = Array.isArray(msg.tiles) ? msg.tiles.slice(0, 20).map((x) => x | 0) : [];
+      if (c < 1 || c > this.countryCount || target < 0 || target >= this.tileCount) return;
+      const claimed = [];
+      const shieldHits = [];
+      for (const idx of tiles) {
+        const res = this._hitOrClaimTile(idx, c);
+        if (res.kind === 'claimed') claimed.push(idx);
+        else if (res.kind === 'shield_hit') shieldHits.push([idx, res.remaining]);
+      }
+      this._broadcast({ t: 'ability_bomb', target, claimed, shieldHits, c });
+    } else if (msg.t === 'ability_shield') {
+      const i = msg.i | 0;
+      const c = msg.c | 0;
+      if (i < 0 || i >= this.tileCount || c < 1 || c > this.countryCount) return;
+      if (this.board[i] === c && this.shields[i] < MAX_TILE_SHIELDS) {
+        this.shields[i]++;
+        this.dirty = true;
+        this._broadcast({ t: 'ability_shield', i, shields: this.shields[i], c });
+      }
+    } else if (msg.t === 'ability_spear') {
+      const c = msg.c | 0;
+      const tiles = Array.isArray(msg.tiles) ? msg.tiles.slice(0, 6).map((x) => x | 0) : [];
+      if (c < 1 || c > this.countryCount) return;
+      const claimed = [];
+      const shieldHits = [];
+      for (const idx of tiles) {
+        const res = this._hitOrClaimTile(idx, c);
+        if (res.kind === 'claimed') claimed.push(idx);
+        else if (res.kind === 'shield_hit') shieldHits.push([idx, res.remaining]);
+      }
+      this._broadcast({ t: 'ability_spear', claimed, shieldHits, c });
+    } else if (msg.t === 'chat_send') {
+      if (meta.isGuest) {
+        socket.send(JSON.stringify({
+          t: 'chat_error',
+          message: 'Create a free account to unlock chat & remove the 40-troop limit',
+        }));
+        return;
+      }
+      const now = Date.now();
+      if (now - meta.lastChatAt < CHAT_COOLDOWN_MS) return;
+      const text = String(msg.text ?? '').replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 200);
+      if (!text) return;
+      meta.lastChatAt = now;
+      const entry = {
+        id: `m${this.chatSeq++}`,
+        countryId: Math.max(1, Math.min(this.countryCount, Number(msg.countryId) || 1)),
+        name: meta.username,
+        text,
+        at: now,
+      };
+      this.chatHistory.push(entry);
+      if (this.chatHistory.length > CHAT_MAX_HISTORY) this.chatHistory.shift();
+      this._broadcast({ t: 'chat_message', ...entry });
+    } else if (msg.t === 'trigger_mega_quiz') {
+      this._startMegaQuiz(msg.countdownMs, msg.questionMs);
+    } else if (msg.t === 'mega_join' && this.activeMega && msg.eventId === this.activeMega.eventId) {
+      this.activeMega.participants.set(meta.id, {
+        clientId: meta.id,
+        socket,
+        name: meta.username,
+        countryId: Number(msg.countryId) || 1,
+        score: 0,
+        answers: new Set(),
+      });
+    } else if (msg.t === 'mega_answer' && this.activeMega && msg.eventId === this.activeMega.eventId) {
+      const p = this.activeMega.participants.get(meta.id);
+      const qIdx = msg.qIdx | 0;
+      if (p && qIdx === this.activeMega.qIdx && !p.answers.has(qIdx)) {
+        p.answers.add(qIdx);
+        const correct = this.activeMega.questions[qIdx]?.answer === (msg.choice | 0);
+        if (correct) p.score++;
+        socket.send(JSON.stringify({
+          t: 'mega_answer_ack',
+          eventId: this.activeMega.eventId,
+          qIdx,
+          correct,
+          correctIndex: this.activeMega.questions[qIdx]?.answer,
+          score: p.score,
+        }));
+      }
+    } else if (msg.t === 'ping') {
+      socket.send(JSON.stringify({ t: 'pong', online: this.clients.size }));
+    }
+  }
+}

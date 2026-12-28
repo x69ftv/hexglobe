@@ -1,0 +1,15 @@
+name = "hexglobe"
+main = "server/worker.js"
+compatibility_date = "2025-01-01"
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+
+[[durable_objects.bindings]]
+name = "HEXGLOBE_ROOM"
+class_name = "HexglobeRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["HexglobeRoom"]

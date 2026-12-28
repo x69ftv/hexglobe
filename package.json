@@ -9,6 +9,8 @@
     "server": "node server/index.mjs",
     "build": "vite build",
     "start": "node server/index.mjs --prod",
+    "cf:dev": "wrangler dev",
+    "cf:deploy": "npm run build && wrangler deploy",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "generate:flags": "node scripts/generate-flag-atlas.mjs",
@@ -36,6 +38,7 @@
     "topojson-client": "^3.1.0",
     "typescript": "^7.1.2",
     "vite": "^8.4.6",
-    "world-atlas": "^2.0.2"
+    "world-atlas": "^2.0.2",
+    "wrangler": "^4.177.0"
   }
 }
