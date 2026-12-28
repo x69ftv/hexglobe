@@ -111,6 +111,7 @@ class WarMusicEngine {
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
   private filter: BiquadFilterNode | null = null;
+  private trackBus: GainNode | null = null;
   private reverbSend: GainNode | null = null;
   private noiseBuf: AudioBuffer | null = null;
   private droneOscs: OscillatorNode[] = [];
@@ -142,8 +143,17 @@ class WarMusicEngine {
     musicStore.set({ trackIndex: idx });
     const track = MUSIC_TRACKS[idx];
     if (this.ctx && this.filter) {
-      this.filter.frequency.setTargetAtTime(track.filterBase, this.ctx.currentTime, 0.35);
-      this.nextBarAt = Math.max(this.nextBarAt, this.ctx.currentTime + 0.08);
+      const t = this.ctx.currentTime;
+      this.filter.frequency.cancelScheduledValues(t);
+      this.filter.frequency.setTargetAtTime(track.filterBase, t, 0.12);
+      if (this.started && musicStore.get().enabled) {
+        // Immediately cut the previous track's audio bus & drone and launch the new track
+        this.resetTrackBus();
+        this.stopDrone();
+        this.startDrone();
+        this.nextBarAt = t + 0.04;
+        this.scheduleNext();
+      }
     }
     this.unlock();
   }
@@ -288,11 +298,38 @@ class WarMusicEngine {
     return ctx;
   }
 
+  private resetTrackBus(): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.filter) return;
+    const old = this.trackBus;
+    if (old) {
+      try {
+        old.gain.cancelScheduledValues(ctx.currentTime);
+        old.gain.setValueAtTime(old.gain.value, ctx.currentTime);
+        old.gain.linearRampToValueAtTime(0, ctx.currentTime + 0.03);
+        setTimeout(() => { try { old.disconnect(); } catch { /* ignore */ } }, 60);
+      } catch { /* ignore */ }
+    }
+    const bus = ctx.createGain();
+    bus.gain.setValueAtTime(1, ctx.currentTime);
+    bus.connect(this.filter);
+    this.trackBus = bus;
+  }
+
+  private stopDrone(): void {
+    for (const o of this.droneOscs) {
+      try { o.stop(); o.disconnect(); } catch { /* ignore */ }
+    }
+    this.droneOscs = [];
+    this.droneGain = null;
+  }
+
   private startLoop(): void {
     if (this.started || !this.ctx || !this.filter) return;
     this.started = true;
+    this.resetTrackBus();
     this.startDrone();
-    this.nextBarAt = this.ctx.currentTime + 0.08;
+    this.nextBarAt = this.ctx.currentTime + 0.05;
     this.scheduleNext();
     this.schedulerId = setInterval(() => this.scheduleNext(), 600);
   }
@@ -303,20 +340,20 @@ class WarMusicEngine {
       clearInterval(this.schedulerId);
       this.schedulerId = null;
     }
-    for (const o of this.droneOscs) {
-      try { o.stop(); o.disconnect(); } catch { /* ignore */ }
+    this.stopDrone();
+    if (this.trackBus) {
+      try { this.trackBus.disconnect(); } catch { /* ignore */ }
+      this.trackBus = null;
     }
-    this.droneOscs = [];
-    this.droneGain = null;
   }
 
   private startDrone(): void {
     const ctx = this.ctx;
-    if (!ctx || !this.filter) return;
+    if (!ctx || !this.trackBus) return;
     const dg = ctx.createGain();
     dg.gain.setValueAtTime(0.001, ctx.currentTime);
-    dg.gain.linearRampToValueAtTime(0.26, ctx.currentTime + 2.0);
-    dg.connect(this.filter);
+    dg.gain.linearRampToValueAtTime(0.26, ctx.currentTime + 0.9);
+    dg.connect(this.trackBus);
     if (this.reverbSend) dg.connect(this.reverbSend);
 
     const root = this.getCurrentTrack().droneRoots[0];
@@ -406,7 +443,8 @@ class WarMusicEngine {
 
   private playDrum(t: number, peak: number, startHz: number): void {
     const ctx = this.ctx;
-    if (!ctx || !this.filter) return;
+    const dest = this.trackBus;
+    if (!ctx || !dest) return;
     const osc = ctx.createOscillator();
     osc.type = 'sine';
     osc.frequency.setValueAtTime(startHz * 1.5, t);
@@ -415,7 +453,7 @@ class WarMusicEngine {
     g.gain.setValueAtTime(0.0001, t);
     g.gain.exponentialRampToValueAtTime(peak, t + 0.012);
     g.gain.exponentialRampToValueAtTime(0.0001, t + 0.52);
-    osc.connect(g).connect(this.filter);
+    osc.connect(g).connect(dest);
     osc.start(t);
     osc.stop(t + 0.56);
 
@@ -430,14 +468,15 @@ class WarMusicEngine {
       ng.gain.setValueAtTime(0.0001, t);
       ng.gain.exponentialRampToValueAtTime(peak * 0.26, t + 0.006);
       ng.gain.exponentialRampToValueAtTime(0.0001, t + 0.13);
-      src.connect(bp).connect(ng).connect(this.filter);
+      src.connect(bp).connect(ng).connect(dest);
       src.start(t, 0, 0.15);
     }
   }
 
   private playPluck(t: number, freq: number, peak: number): void {
     const ctx = this.ctx;
-    if (!ctx || !this.filter) return;
+    const dest = this.trackBus;
+    if (!ctx || !dest) return;
     const o = ctx.createOscillator();
     o.type = 'triangle';
     o.frequency.value = freq;
@@ -456,7 +495,7 @@ class WarMusicEngine {
     g2.gain.value = 0.22;
     o.connect(lp);
     o2.connect(g2).connect(lp);
-    lp.connect(g).connect(this.filter);
+    lp.connect(g).connect(dest);
     if (this.reverbSend) g.connect(this.reverbSend);
     o.start(t);
     o2.start(t);
@@ -466,7 +505,8 @@ class WarMusicEngine {
 
   private playHorn(t: number, freq: number, dur: number, peak: number, tone: OscillatorType): void {
     const ctx = this.ctx;
-    if (!ctx || !this.filter) return;
+    const dest = this.trackBus;
+    if (!ctx || !dest) return;
     const out = ctx.createGain();
     out.gain.setValueAtTime(0.0001, t);
     out.gain.linearRampToValueAtTime(peak, t + Math.min(0.45, dur * 0.28));
@@ -496,7 +536,7 @@ class WarMusicEngine {
 
     o1.connect(g1).connect(lp);
     o2.connect(g2).connect(lp);
-    lp.connect(out).connect(this.filter);
+    lp.connect(out).connect(dest);
     if (this.reverbSend) out.connect(this.reverbSend);
 
     o1.start(t);

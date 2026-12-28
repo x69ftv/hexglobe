@@ -49,9 +49,10 @@ import { QuizController } from './QuizController';
 import { loadSinglePlayerSlot, saveSinglePlayerSlot, type Difficulty, type SaveSlotId } from './saveManager';
 import { settingsStore } from './settings';
 import type { ActiveFormation, ClaimEvent, FactionId, LandData, ProvinceConqueredEvent } from './types';
-import { WebSocketGameStateAdapter, type AbilityBroadcastListener, type ChatMessage } from './WebSocketGameStateAdapter';
+import { WebSocketGameStateAdapter, type AbilityBroadcastListener } from './WebSocketGameStateAdapter';
 
 export const STREAK_WINDOW_MS = 1100;
+export const ACTION_DEBOUNCE_MS = 300;
 const TERRITORY_SCAN_CAP = 600;
 const AUTOSAVE_INTERVAL_MS = 30_000;
 const SP_SHIELD_DROP_MS = 20_000;
@@ -79,7 +80,6 @@ export interface FxCallbacks {
 let toastId = 1;
 let alertId = 1;
 let flySeq = 1;
-let localEventSeq = 1;
 let warFeedId = 1;
 
 export class GameController {
@@ -195,9 +195,12 @@ export class GameController {
         next.subscribeAbilityBroadcast((ev) => this.abilityFxSubscribers.forEach((l) => l(ev))),
         next.subscribeChat((msgs, isHistory) => {
           sessionStore.set((s) => {
-            if (isHistory) return { chatMessages: msgs.slice(-100), chatUnread: 0 };
-            const combined = [...s.chatMessages, ...msgs].slice(-100);
-            return { chatMessages: combined, chatUnread: s.chatOpen ? 0 : s.chatUnread + msgs.length };
+            if (isHistory) return { chatMessages: msgs.filter((m) => !m.system).slice(-100), chatUnread: 0 };
+            const playerMsgs = msgs.filter((m) => !m.system);
+            if (!playerMsgs.length) return s;
+            const combined = [...s.chatMessages, ...playerMsgs].slice(-100);
+            const readingChat = s.chatOpen && s.chatTab === 'chat';
+            return { chatMessages: combined, chatUnread: readingChat ? 0 : s.chatUnread + playerMsgs.length };
           });
         }),
         next.subscribeChatError((message) => {
@@ -396,21 +399,43 @@ export class GameController {
   // Chat & Events
   // ---------------------------------------------------------------------------
 
+  // System events route exclusively to the dedicated Events tab (never polluting player Chat)
   addEventFeed(countryId: number, name: string, text: string): void {
-    const msg: ChatMessage = { id: `ev-${localEventSeq++}`, countryId, name, text, at: Date.now(), system: true };
-    sessionStore.set((s) => ({
-      chatMessages: [...s.chatMessages, msg].slice(-100),
-      chatUnread: s.chatOpen ? 0 : s.chatUnread + 1,
-    }));
+    this.pushWarEvent('capture', `${name} ${text}`, countryId);
   }
 
   pushWarEvent(kind: WarFeedEntry['kind'], text: string, countryId?: number, formableId?: string): void {
     const entry: WarFeedEntry = { id: warFeedId++, kind, text, countryId, formableId, at: Date.now() };
-    sessionStore.set((s) => ({ warFeed: [entry, ...s.warFeed].slice(0, 40) }));
+    sessionStore.set((s) => {
+      const readingEvents = s.chatOpen && s.chatTab === 'events';
+      return {
+        warFeed: [entry, ...s.warFeed].slice(0, 60),
+        eventFeed: [...s.eventFeed, entry].slice(-120),
+        eventsUnread: readingEvents ? 0 : s.eventsUnread + 1,
+      };
+    });
+  }
+
+  setChatTab(tab: 'chat' | 'events'): void {
+    sessionStore.set((s) => ({
+      chatTab: tab,
+      chatUnread: tab === 'chat' ? 0 : s.chatUnread,
+      eventsUnread: tab === 'events' ? 0 : s.eventsUnread,
+      chatError: null,
+    }));
+    sound.tick();
   }
 
   toggleChat(): void {
-    sessionStore.set((s) => ({ chatOpen: !s.chatOpen, chatUnread: !s.chatOpen ? 0 : s.chatUnread, chatError: null }));
+    sessionStore.set((s) => {
+      const opening = !s.chatOpen;
+      return {
+        chatOpen: opening,
+        chatUnread: opening && s.chatTab === 'chat' ? 0 : s.chatUnread,
+        eventsUnread: opening && s.chatTab === 'events' ? 0 : s.eventsUnread,
+        chatError: null,
+      };
+    });
     sound.tick();
   }
 
@@ -672,6 +697,8 @@ export class GameController {
     const def = ABILITY_BY_ID.get(armed);
     if (!def || !this.fx) return null;
     const now = Date.now();
+    if (now < sessionStore.get().actionCooldownUntil) return null;
+    sessionStore.set({ actionCooldownUntil: now + ACTION_DEBOUNCE_MS });
 
     if (armed === 'bomb') {
       const tiles = getBombTiles(this.land, this.fx.getCenters(), tileIndex);
@@ -764,6 +791,8 @@ export class GameController {
     if (!fid) { sessionStore.set({ pickerOpen: true }); return null; }
 
     if (s.armedAbility) return this.fireArmedAbility(tileIndex, s.armedAbility, fid);
+    const nowMs = Date.now();
+    if (nowMs < s.actionCooldownUntil) return null;
     if (s.clicks < 1) { sound.deflect(); return null; }
 
     const now = performance.now();
@@ -773,7 +802,7 @@ export class GameController {
     this.streakTimer = setTimeout(() => sessionStore.set({ streak: 0 }), STREAK_WINDOW_MS + 60);
 
     const outcome = this.activeAdapter.claimWithOutcome(tileIndex, fid, { source: 'player' });
-    sessionStore.set({ streak, lastTapAt: now, clicks: Math.max(0, s.clicks - 1) });
+    sessionStore.set({ streak, lastTapAt: now, actionCooldownUntil: nowMs + ACTION_DEBOUNCE_MS, clicks: Math.max(0, s.clicks - 1) });
 
     if (outcome.hitShield) {
       sound.deflect();

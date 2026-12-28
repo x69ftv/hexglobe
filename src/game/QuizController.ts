@@ -104,11 +104,24 @@ export class QuizController {
     }, delay);
   }
 
+  private pushQuizEvent(text: string): void {
+    sessionStore.set((s) => {
+      const entry = { id: Date.now() + Math.floor(Math.random() * 999), kind: 'quiz' as const, text, at: Date.now() };
+      const readingEvents = s.chatOpen && s.chatTab === 'events';
+      return {
+        warFeed: [entry, ...s.warFeed].slice(0, 60),
+        eventFeed: [...s.eventFeed, entry].slice(-120),
+        eventsUnread: readingEvents ? 0 : s.eventsUnread + 1,
+      };
+    });
+  }
+
   triggerSoloQuiz(): void {
     if (!this.bank.length) return;
     const q = this.bank[(Math.random() * this.bank.length) | 0];
     const province = this.pickQuizProvince(q.flagCode);
     sound.quizPing();
+    this.pushQuizEvent(`NEW QUIZ spawned in ${province?.name ?? 'the world'}!`);
     sessionStore.set({
       soloQuiz: {
         phase: 'ready',
@@ -205,6 +218,7 @@ export class QuizController {
       ],
     };
     sound.quizPing();
+    this.pushQuizEvent(`NEW MEGA QUIZ in ${province?.name ?? 'the world'}!`);
     sessionStore.set({
       megaQuiz: {
         phase: 'countdown',
@@ -331,12 +345,14 @@ export class QuizController {
     const cur = sessionStore.get().megaQuiz;
     if (msg.t === 'mega_countdown') {
       sound.quizPing();
+      const prov = (msg.province as QuizProvinceTarget) ?? this.pickQuizProvince();
+      this.pushQuizEvent(`NEW MEGA QUIZ in ${prov?.name ?? 'the world'}!`);
       sessionStore.set({
         megaQuiz: {
           phase: 'countdown',
           eventId: msg.eventId as string,
           joined: false,
-          province: (msg.province as QuizProvinceTarget) ?? this.pickQuizProvince(),
+          province: prov,
           startsAt: msg.startsAt as number,
           total: (msg.total as number) ?? 5,
           myScore: 0,

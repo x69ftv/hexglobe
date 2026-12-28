@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
 import { sound } from '../audio/soundEngine';
+import { authStore } from '../game/auth';
 import { FACTIONS, getDisplayCountry } from '../game/factions';
 import type { GameController } from '../game/GameController';
 import { profileStore, sessionStore } from '../game/profile';
 import { useStore } from '../lib/store';
+import { BadgeIcon } from './BadgeIcon';
 import { CountryFlag } from './CountryFlag';
 import { IconClose, IconExpand, IconMenu, IconUsers } from './icons';
 import { PicGem, PicTrophy } from './PictureIcons';
@@ -33,6 +35,7 @@ export function Leaderboard({ game }: { game: GameController }) {
   const conn = useStore(sessionStore, (s) => s.connection);
   const sortMode = useStore(sessionStore, (s) => s.leaderboardSort);
   const activeFormations = useStore(sessionStore, (s) => s.activeFormations);
+  const myBadge = useStore(authStore, (a) => (a.isGuest ? '' : a.activeBadge));
 
   const counts = game.adapter.countsByCountryId();
   const values = game.adapter.valueByCountryId();
@@ -126,6 +129,7 @@ export function Leaderboard({ game }: { game: GameController }) {
               label={sortMode === 'value' ? val.toFixed(0) : fmt.format(tiles)}
               pct={(sortMode === 'value' ? val : tiles) / leaderMetric}
               isMine={f.id === mine}
+              badge={f.id === mine ? myBadge : ''}
             />
           ))}
           {showPinnedMine && myDisp && (
@@ -140,6 +144,7 @@ export function Leaderboard({ game }: { game: GameController }) {
                 label={sortMode === 'value' ? (myActiveIdx >= 0 ? activeRanked[myActiveIdx].val.toFixed(0) : '0') : fmt.format(myActiveIdx >= 0 ? activeRanked[myActiveIdx].tiles : 0)}
                 pct={myActiveIdx >= 0 ? (sortMode === 'value' ? activeRanked[myActiveIdx].val : activeRanked[myActiveIdx].tiles) / leaderMetric : 0}
                 isMine
+                badge={myBadge}
               />
             </>
           )}
@@ -153,6 +158,7 @@ export function LeaderboardModal({ game }: { game: GameController }) {
   useThrottledClaims(game, 500);
   const mine = useStore(profileStore, (s) => s.factionId);
   const activeFormations = useStore(sessionStore, (s) => s.activeFormations);
+  const myBadge = useStore(authStore, (a) => (a.isGuest ? '' : a.activeBadge));
   const counts = game.adapter.countsByCountryId();
   const values = game.adapter.valueByCountryId();
   const total = game.land.tileCount;
@@ -185,7 +191,10 @@ export function LeaderboardModal({ game }: { game: GameController }) {
             <div key={f.id} className={`flex items-center gap-2.5 rounded-xl px-2.5 py-1.5 ${f.id === mine ? 'bg-white/10' : 'bg-white/[0.025]'}`}>
               <span className="w-5 text-right font-mono text-[11px] text-white/40 tabular-nums">{i + 1}</span>
               <CountryFlag code={disp.code} formableId={disp.formableId} size="sm" />
-              <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-white">{disp.name}</span>
+              <span className="flex min-w-0 flex-1 items-center gap-1.5 text-[12.5px] font-medium text-white">
+                <span className="truncate">{disp.name}</span>
+                {f.id === mine && myBadge && <BadgeIcon id={myBadge} size={15} />}
+              </span>
               <span className="flex items-center gap-0.5 font-mono text-[10px] text-amber-200/80 tabular-nums">
                 <PicGem size={11} />{val.toFixed(0)}
               </span>
@@ -204,7 +213,10 @@ export function LeaderboardModal({ game }: { game: GameController }) {
                 return (
                   <div key={c.countryId} className="flex items-center gap-2 rounded-lg bg-white/[0.04] px-2.5 py-1.5 text-[11.5px]">
                     <CountryFlag code={disp.code} formableId={disp.formableId} size="xs" />
-                    <span className="min-w-0 flex-1 truncate text-white/80">{disp.name}</span>
+                    <span className="flex min-w-0 flex-1 items-center gap-1 text-white/80">
+                      <span className="truncate">{disp.name}</span>
+                      {c.badge && <BadgeIcon id={c.badge} size={14} />}
+                    </span>
                     <span className="font-mono text-[10.5px] text-amber-200 tabular-nums">{c.clicks}</span>
                   </div>
                 );
@@ -217,12 +229,15 @@ export function LeaderboardModal({ game }: { game: GameController }) {
   );
 }
 
-function Row({ rank, code, formableId, name, color, label, pct, isMine }: { rank: number; code: string; formableId?: string | null; name: string; color: string; label: string; pct: number; isMine: boolean }) {
+function Row({ rank, code, formableId, name, color, label, pct, isMine, badge }: { rank: number; code: string; formableId?: string | null; name: string; color: string; label: string; pct: number; isMine: boolean; badge?: string }) {
   return (
     <li className={`relative flex items-center gap-2 rounded-lg px-1.5 py-1 ${isMine ? 'bg-white/[0.08]' : ''}`}>
       <span className="w-3 text-right font-mono text-[10px] text-white/30 tabular-nums">{rank}</span>
       <CountryFlag code={code} formableId={formableId} size="xs" />
-      <span className={`min-w-0 flex-1 truncate text-[12px] ${isMine ? 'font-semibold text-white' : 'text-white/75'}`}>{name}</span>
+      <span className={`flex min-w-0 flex-1 items-center gap-1 text-[12px] ${isMine ? 'font-semibold text-white' : 'text-white/75'}`}>
+        <span className="truncate">{name}</span>
+        {badge && <BadgeIcon id={badge} size={14} />}
+      </span>
       {isMine && <span className="rounded bg-white/10 px-1 text-[8.5px] font-bold tracking-wider text-white/75">YOU</span>}
       <span className="w-10 text-right font-mono text-[11px] text-white/70 tabular-nums">{label}</span>
       <span className="absolute right-1.5 bottom-0 left-7 h-px overflow-hidden">

@@ -166,12 +166,16 @@ export interface Session {
   // Formables & collapse
   activeFormations: Record<number, ActiveFormation>;
   formationCooldowns: Record<number, number>;
-  // Abilities & Chat
+  // Abilities & Chat / Events
   armedAbility: AbilityId | null;
   cooldowns: Record<AbilityId, number>;
+  actionCooldownUntil: number;
   chatMessages: ChatMessage[];
+  eventFeed: WarFeedEntry[];
+  chatTab: 'chat' | 'events';
   chatOpen: boolean;
   chatUnread: number;
+  eventsUnread: number;
   chatCooldownUntil: number;
   chatError: string | null;
   // Quizzes
@@ -216,9 +220,13 @@ export const sessionStore = createStore<Session>({
   formationCooldowns: {},
   armedAbility: null,
   cooldowns: { bomb: 0, fill: 0, shield: 0, spear: 0, overcharge: 0 },
+  actionCooldownUntil: 0,
   chatMessages: [],
+  eventFeed: [],
+  chatTab: 'chat',
   chatOpen: false,
   chatUnread: 0,
+  eventsUnread: 0,
   chatCooldownUntil: 0,
   chatError: null,
   soloQuiz: null,
@@ -252,7 +260,8 @@ export function openExclusiveDrawer(target: ExclusiveDrawer): void {
   sessionStore.set({
     formationsOpen: next('formations', s.formationsOpen),
     chatOpen: next('chat', s.chatOpen),
-    chatUnread: target === 'chat' && !s.chatOpen ? 0 : s.chatUnread,
+    chatUnread: target === 'chat' && !s.chatOpen && s.chatTab === 'chat' ? 0 : s.chatUnread,
+    eventsUnread: target === 'chat' && !s.chatOpen && s.chatTab === 'events' ? 0 : s.eventsUnread,
     chatError: target === 'chat' ? null : s.chatError,
     leaderboardExpanded: next('leaderboard', s.leaderboardExpanded),
     shopOpen: next('shop', s.shopOpen),

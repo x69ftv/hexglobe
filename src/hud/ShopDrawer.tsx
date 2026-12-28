@@ -15,13 +15,14 @@ import {
   regenTuningCost,
 } from '../game/economy';
 import type { GameController } from '../game/GameController';
-import { profileStore } from '../game/profile';
+import { profileStore, sessionStore } from '../game/profile';
 import { useStore } from '../lib/store';
 import {
   IconAward,
   IconBomb,
   IconCheck,
   IconCheckCircle,
+  IconClose,
   IconCoin,
   IconCrown,
   IconFill,
@@ -56,7 +57,7 @@ const AWARD_ICONS = {
   flame: IconBomb,
 };
 
-export function ShopDrawer({ game }: { game: GameController }) {
+export function ShopDrawer({ game, asModal = false }: { game: GameController; asModal?: boolean }) {
   const [tab, setTab] = useState<Tab>('shop');
   const econ = useStore(economyStore, (s) => s);
   const profile = useStore(profileStore, (s) => s);
@@ -74,14 +75,35 @@ export function ShopDrawer({ game }: { game: GameController }) {
     regionsCount: profile.regionsCaptured.length,
   };
 
-  return (
-    <div className="glass animate-rise pointer-events-auto w-[332px] overflow-hidden rounded-2xl">
+  const close = () => {
+    sound.tick();
+    sessionStore.set({ shopOpen: false });
+  };
+
+  const panel = (
+    <div
+      className={`glass animate-rise pointer-events-auto flex flex-col overflow-hidden rounded-2xl ${
+        asModal ? 'max-h-[82dvh] w-[min(94vw,440px)] rounded-3xl' : 'w-[332px]'
+      }`}
+      onClick={(e) => e.stopPropagation()}
+    >
       <div className="flex items-center justify-between px-4 pt-3 pb-2">
-        <span className="text-[13px] font-semibold text-white">Progression & Shop</span>
-        <span className="flex items-center gap-1 rounded-full bg-amber-300/15 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-amber-200 tabular-nums">
-          <IconCoin className="text-amber-300" />
-          {econ.tokens.toLocaleString()}
-        </span>
+        <span className="text-[14px] font-bold text-white">Progression & Shop</span>
+        <div className="flex items-center gap-2">
+          <span className="flex items-center gap-1 rounded-full bg-amber-300/15 px-2.5 py-1 font-mono text-[11.5px] font-bold text-amber-200 tabular-nums">
+            <IconCoin className="text-amber-300" />
+            {econ.tokens.toLocaleString()}
+          </span>
+          {asModal && (
+            <button
+              onClick={close}
+              className="flex h-8 w-8 items-center justify-center rounded-full bg-white/[0.06] text-white/60 hover:bg-white/15 hover:text-white"
+              aria-label="Close shop"
+            >
+              <IconClose />
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="mx-3 mb-2 grid grid-cols-4 gap-1 rounded-xl bg-white/[0.04] p-1">
@@ -152,15 +174,15 @@ export function ShopDrawer({ game }: { game: GameController }) {
                   <button
                     disabled={!canAfford}
                     onClick={() => { if (buyAbility(a.id)) sound.reward(); else sound.deflect(); }}
-                    className={`shrink-0 rounded-lg px-2.5 py-1 font-mono text-[10.5px] font-bold transition-colors ${
+                    className={`flex min-h-[44px] min-w-[60px] shrink-0 items-center justify-center gap-1 rounded-xl px-3 font-mono text-[11.5px] font-bold transition-colors ${
                       stockMaxed
                         ? 'bg-white/10 text-white/45'
                         : canAfford
-                          ? 'bg-amber-300 text-black hover:bg-amber-200'
+                          ? 'bg-amber-300 text-black hover:bg-amber-200 active:scale-95'
                           : 'bg-white/[0.06] text-white/30'
                     }`}
                   >
-                    {stockMaxed ? 'Cap' : a.cost}
+                    {stockMaxed ? 'Cap' : <><IconCoin size={12} />{a.cost}</>}
                   </button>
                 </div>
               );
@@ -305,6 +327,18 @@ export function ShopDrawer({ game }: { game: GameController }) {
       </div>
     </div>
   );
+
+  if (asModal) {
+    return (
+      <div
+        className="animate-fade pointer-events-auto absolute inset-0 z-40 flex items-center justify-center bg-black/60 p-3 backdrop-blur-[3px]"
+        onClick={close}
+      >
+        {panel}
+      </div>
+    );
+  }
+  return panel;
 }
 
 function ShopUpgradeCard({
@@ -321,16 +355,16 @@ function ShopUpgradeCard({
         <div className="text-[10px] text-white/45">{subtitle}</div>
       </div>
       {maxed ? (
-        <span className="rounded-lg bg-white/10 px-2.5 py-1 text-[10.5px] font-semibold text-white/60">Max</span>
+        <span className="flex min-h-[44px] items-center rounded-xl bg-white/10 px-3 text-[11px] font-semibold text-white/60">Max</span>
       ) : (
         <button
           disabled={!canAfford}
           onClick={onBuy}
-          className={`shrink-0 rounded-lg px-2.5 py-1 font-mono text-[10.5px] font-bold transition-colors ${
-            canAfford ? 'bg-sky-500 text-white hover:bg-sky-400' : 'bg-white/[0.06] text-white/30'
+          className={`flex min-h-[44px] min-w-[60px] shrink-0 items-center justify-center gap-1 rounded-xl px-3 font-mono text-[11.5px] font-bold transition-colors ${
+            canAfford ? 'bg-sky-500 text-white hover:bg-sky-400 active:scale-95' : 'bg-white/[0.06] text-white/30'
           }`}
         >
-          {cost}
+          <IconCoin size={12} />{cost}
         </button>
       )}
     </div>

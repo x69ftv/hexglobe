@@ -49,7 +49,7 @@ const RIPPLE_RADIUS = GLOBE_RADIUS * 1.0034;
 const COUNTRY_OUTER_BORDER_RADIUS = GLOBE_RADIUS + 0.004 * MAP_SCALE;
 const COUNTRY_INNER_BORDER_RADIUS = GLOBE_RADIUS + 0.0043 * MAP_SCALE;
 const PROVINCE_BORDER_RADIUS = GLOBE_RADIUS + 0.0032 * MAP_SCALE;
-const SHIELD_ICON_RADIUS = GLOBE_RADIUS * 1.0075;
+const SHIELD_ICON_RADIUS = GLOBE_RADIUS * 1.0038;
 const QUIZ_BEACON_RADIUS = GLOBE_RADIUS * 1.042;
 const AUTO_ROTATE_RESUME_MS = 9000;
 const LIGHT_VIEW = new THREE.Vector3(-0.42, 0.58, 0.69).normalize();
@@ -109,16 +109,23 @@ void main() {
   vLevel = aLevel;
   vec3 dir = normalize(aAnchor);
   float facing = dot(dir, uCamDir);
-  float horizonFade = smoothstep(0.08, 0.28, facing);
-  float zoomFade = 1.0 - smoothstep(uGlobeRadius * 1.95, uGlobeRadius * 2.85, uCameraDist);
+  float horizonFade = smoothstep(0.06, 0.2, facing);
+  float zoomFade = 1.0 - smoothstep(uGlobeRadius * 1.78, uGlobeRadius * 2.28, uCameraDist);
   vVis = horizonFade * zoomFade;
-  float camDist = length(cameraPosition - aAnchor);
-  float zoomScale = clamp((camDist - uGlobeRadius * 0.08) / (uGlobeRadius * 1.15), 0.42, 1.15);
-  float size = uBaseSize * zoomScale * step(0.5, aLevel) * step(0.02, vVis);
+  if (aLevel < 0.5 || vVis < 0.02) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
   vec3 right = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
   vec3 up = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
-  vec3 worldPos = aAnchor + (right * position.x + up * position.y) * size;
-  gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+  vec3 worldPos = aAnchor + (right * position.x + up * position.y) * uBaseSize;
+  vec4 clip = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+  // GPU frustum cull for thousands of per-tile shields
+  if (abs(clip.x) > clip.w * 1.15 || abs(clip.y) > clip.w * 1.15) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+  gl_Position = clip;
 }
 `;
 
@@ -130,10 +137,12 @@ varying float vVis;
 
 void main() {
   if (vLevel < 0.5 || vVis < 0.05) discard;
-  float idx = clamp(floor(vLevel + 0.5) - 1.0, 0.0, 7.0);
-  vec2 atlasUv = vec2((idx + vUv.x) / 8.0, vUv.y);
+  float idx = clamp(floor(vLevel + 0.5) - 1.0, 0.0, 98.0);
+  float col = mod(idx, 10.0);
+  float row = floor(idx / 10.0);
+  vec2 atlasUv = vec2((col + vUv.x) / 10.0, 1.0 - (row + 1.0 - vUv.y) / 10.0);
   vec4 tex = texture2D(uShieldAtlas, atlasUv);
-  if (tex.a < 0.12) discard;
+  if (tex.a < 0.14) discard;
   gl_FragColor = vec4(tex.rgb, tex.a * vVis);
 }
 `;
@@ -196,49 +205,42 @@ function buildTemplateHexPrism(): THREE.InstancedBufferGeometry {
   return geo;
 }
 
-/** Builds a crisp 8-slot (1024x128) offscreen sprite atlas of illustrated metallic shields numbered 1..8. */
+/** Builds a crisp 10x10 (1024x1024) sprite atlas of illustrated metallic shields numbered 1..99. */
 function buildNumberedShieldAtlas(): THREE.CanvasTexture {
-  const w = 1024;
-  const h = 128;
+  const size = 1024;
+  const cols = 10;
+  const cell = size / cols;
   const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
+  canvas.width = size;
+  canvas.height = size;
   const ctx = canvas.getContext('2d')!;
-  ctx.clearRect(0, 0, w, h);
+  ctx.clearRect(0, 0, size, size);
 
-  for (let i = 0; i < 8; i++) {
+  for (let i = 0; i < 99; i++) {
     const level = i + 1;
-    const cx = i * 128 + 64;
-    const cy = 64;
+    const col = i % cols;
+    const row = Math.floor(i / cols);
+    const cx = col * cell + cell * 0.5;
+    const cy = row * cell + cell * 0.5;
+    const sc = cell / 128;
+
     ctx.save();
     ctx.translate(cx, cy);
-
-    const aura = ctx.createRadialGradient(0, 0, 14, 0, 0, 56);
-    if (level >= 6) {
-      aura.addColorStop(0, 'rgba(251, 191, 36, 0.55)');
-      aura.addColorStop(1, 'rgba(251, 191, 36, 0)');
-    } else {
-      aura.addColorStop(0, 'rgba(56, 189, 248, 0.52)');
-      aura.addColorStop(1, 'rgba(56, 189, 248, 0)');
-    }
-    ctx.fillStyle = aura;
-    ctx.beginPath();
-    ctx.arc(0, 0, 56, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.scale(sc, sc);
 
     const traceShield = (s: number) => {
       ctx.beginPath();
-      ctx.moveTo(0, -48 * s);
-      ctx.lineTo(39 * s, -34 * s);
-      ctx.lineTo(36 * s, 8 * s);
-      ctx.quadraticCurveTo(28 * s, 35 * s, 0, 50 * s);
-      ctx.quadraticCurveTo(-28 * s, 35 * s, -36 * s, 8 * s);
-      ctx.lineTo(-39 * s, -34 * s);
+      ctx.moveTo(0, -50 * s);
+      ctx.lineTo(42 * s, -35 * s);
+      ctx.lineTo(39 * s, 9 * s);
+      ctx.quadraticCurveTo(30 * s, 37 * s, 0, 52 * s);
+      ctx.quadraticCurveTo(-30 * s, 37 * s, -39 * s, 9 * s);
+      ctx.lineTo(-42 * s, -35 * s);
       ctx.closePath();
     };
 
     traceShield(1.06);
-    ctx.fillStyle = 'rgba(2, 6, 23, 0.92)';
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.94)';
     ctx.fill();
 
     traceShield(1.0);
@@ -261,22 +263,24 @@ function buildNumberedShieldAtlas(): THREE.CanvasTexture {
 
     traceShield(0.84);
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
-    ctx.lineWidth = 2.5;
+    ctx.lineWidth = 3;
     ctx.stroke();
 
     ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
     ctx.beginPath();
     ctx.moveTo(0, -40);
-    ctx.lineTo(29, -29);
+    ctx.lineTo(30, -29);
     ctx.lineTo(0, 12);
     ctx.closePath();
     ctx.fill();
 
-    ctx.font = '900 58px system-ui, -apple-system, sans-serif';
+    ctx.font = level >= 10
+      ? '900 50px system-ui, -apple-system, sans-serif'
+      : '900 62px system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.lineWidth = 12;
-    ctx.strokeStyle = 'rgba(2, 6, 23, 0.94)';
+    ctx.lineWidth = 11;
+    ctx.strokeStyle = 'rgba(2, 6, 23, 0.96)';
     ctx.strokeText(String(level), 0, 3);
     ctx.fillStyle = '#ffffff';
     ctx.fillText(String(level), 0, 3);
@@ -389,7 +393,6 @@ export class GlobeRenderer {
   private readonly shieldAnchors: Float32Array;
   private readonly shieldLevels: Float32Array;
   private readonly shieldIconCap: number;
-  private readonly provTileLists: number[][];
   private quizSprite: THREE.Sprite | null = null;
   private quizBaseDir: THREE.Vector3 | null = null;
   private readonly colorData: Float32Array;
@@ -463,12 +466,6 @@ export class GlobeRenderer {
     const n = opts.land.tileCount;
     this.centers = opts.land.centers;
     this.currentCountryIds = new Uint16Array(n);
-
-    this.provTileLists = Array.from({ length: opts.land.provinces.length }, () => []);
-    for (let i = 0; i < n; i++) {
-      const pi = opts.land.provinceIndices[i];
-      if (pi < this.provTileLists.length) this.provTileLists[pi].push(i);
-    }
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: tierCfg.antialias,
@@ -587,9 +584,9 @@ export class GlobeRenderer {
     const countryOuterGeo = buildLineSegmentsGeometry(opts.land.borderSegments, COUNTRY_OUTER_BORDER_RADIUS);
     this.countryOuterBorderMat = new LineMaterial({
       color: 0x020617,
-      linewidth: 4.0,
+      linewidth: 3.2,
       transparent: true,
-      opacity: 0.92,
+      opacity: 0.8,
       depthWrite: false,
       polygonOffset: true,
       polygonOffsetFactor: -2,
@@ -603,10 +600,10 @@ export class GlobeRenderer {
 
     const countryInnerGeo = buildLineSegmentsGeometry(opts.land.borderSegments, COUNTRY_INNER_BORDER_RADIUS);
     this.countryInnerBorderMat = new LineMaterial({
-      color: 0xf1f5f9,
-      linewidth: 2.3,
+      color: 0x94a3b8,
+      linewidth: 1.8,
       transparent: true,
-      opacity: 0.9,
+      opacity: 0.66,
       depthWrite: false,
       polygonOffset: true,
       polygonOffsetFactor: -3,
@@ -648,7 +645,8 @@ export class GlobeRenderer {
       fragmentShader: SHIELD_ICON_FRAG,
       uniforms: {
         uShieldAtlas: { value: shieldAtlasTex },
-        uBaseSize: { value: 0.0135 * GLOBE_RADIUS },
+        // Sized cleanly at ~61% of a single hex width so badges never spill over neighbors
+        uBaseSize: { value: opts.land.avgHexRadius * 1.22 * GLOBE_RADIUS },
         uCameraDist: { value: GLOBE_RADIUS * 2.15 },
         uGlobeRadius: { value: GLOBE_RADIUS },
         uCamDir: { value: this.camDir },
@@ -797,43 +795,15 @@ export class GlobeRenderer {
 
   syncShields(shields: Uint8Array): void {
     const n = Math.min(this.opts.land.tileCount, shields.length);
-    for (let i = 0; i < n; i++) this.animData[i * 4 + 2] = shields[i];
+    const candidates: { idx: number; level: number }[] = [];
+    for (let i = 0; i < n; i++) {
+      const s = shields[i];
+      this.animData[i * 4 + 2] = s;
+      if (s > 0) candidates.push({ idx: i, level: Math.min(99, s) });
+    }
     this.texDirty = true;
 
-    const provinces = this.opts.land.provinces;
-    const candidates: { x: number; y: number; z: number; level: number }[] = [];
-    for (let p = 0; p < this.provTileLists.length; p++) {
-      const tiles = this.provTileLists[p];
-      let bestLevel = 0;
-      let shieldedCount = 0;
-      let sumX = 0, sumY = 0, sumZ = 0;
-      for (let k = 0; k < tiles.length; k++) {
-        const idx = tiles[k];
-        const s = shields[idx];
-        if (s > 0) {
-          shieldedCount++;
-          if (s > bestLevel) bestLevel = s;
-          sumX += this.centers[idx * 3];
-          sumY += this.centers[idx * 3 + 1];
-          sumZ += this.centers[idx * 3 + 2];
-        }
-      }
-      if (bestLevel > 0 && shieldedCount > 0) {
-        const prov = provinces[p];
-        let ax = sumX, ay = sumY, az = sumZ;
-        if (prov && typeof prov.lat === 'number' && typeof prov.lng === 'number') {
-          const v = latLngToVec3(prov.lat, prov.lng, 1) as number[];
-          ax = v[0]; ay = v[1]; az = v[2];
-        }
-        const len = Math.hypot(ax, ay, az) || 1;
-        candidates.push({
-          x: (ax / len) * SHIELD_ICON_RADIUS,
-          y: (ay / len) * SHIELD_ICON_RADIUS,
-          z: (az / len) * SHIELD_ICON_RADIUS,
-          level: bestLevel,
-        });
-      }
-    }
+    // Individual per-tile shield icons (zero province grouping)
     if (candidates.length > this.shieldIconCap) {
       candidates.sort((a, b) => b.level - a.level);
       candidates.length = this.shieldIconCap;
@@ -841,11 +811,13 @@ export class GlobeRenderer {
 
     const identity = new THREE.Matrix4();
     const count = candidates.length;
+    const c = this.centers;
     for (let i = 0; i < count; i++) {
-      const { x, y, z, level } = candidates[i];
-      this.shieldAnchors[i * 3] = x;
-      this.shieldAnchors[i * 3 + 1] = y;
-      this.shieldAnchors[i * 3 + 2] = z;
+      const { idx, level } = candidates[i];
+      const o = idx * 3;
+      this.shieldAnchors[i * 3] = c[o] * SHIELD_ICON_RADIUS;
+      this.shieldAnchors[i * 3 + 1] = c[o + 1] * SHIELD_ICON_RADIUS;
+      this.shieldAnchors[i * 3 + 2] = c[o + 2] * SHIELD_ICON_RADIUS;
       this.shieldLevels[i] = level;
       this.shieldMesh.setMatrixAt(i, identity);
     }
@@ -1067,7 +1039,7 @@ export class GlobeRenderer {
     this.tileMat.uniforms.uZoomBlend.value = zoomBlend;
 
     if (this.bordersEnabled) {
-      const provOp = (1.0 - THREE.MathUtils.smoothstep(dist, GLOBE_RADIUS * 1.22, GLOBE_RADIUS * 1.82)) * 0.62;
+      const provOp = (1.0 - THREE.MathUtils.smoothstep(dist, GLOBE_RADIUS * 1.22, GLOBE_RADIUS * 1.82)) * 0.48;
       this.provinceBorderMat.opacity = provOp;
       this.provinceBorders.visible = provOp > 0.01;
     }

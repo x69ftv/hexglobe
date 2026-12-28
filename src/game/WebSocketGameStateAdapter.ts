@@ -14,12 +14,14 @@ export interface ConnectionState {
 export interface Contributor {
   countryId: number;
   clicks: number;
+  badge?: string;
 }
 
 export interface ChatMessage {
   id: string;
   countryId: number;
   name: string;
+  badge?: string;
   text: string;
   at: number;
   system?: boolean;
@@ -119,6 +121,10 @@ export class WebSocketGameStateAdapter extends LocalGameStateAdapter {
   sendAuth(): void {
     const auth = authStore.get();
     this.sendRaw({ t: 'auth', token: auth.token, guestName: auth.guestName });
+  }
+
+  sendSetBadge(badgeId: string): void {
+    this.sendRaw({ t: 'set_badge', badgeId });
   }
 
   sendFormEmpire(countryId: number, formableId: string): void {
@@ -333,6 +339,20 @@ export class WebSocketGameStateAdapter extends LocalGameStateAdapter {
       this.remoteProvinceListeners.forEach((l) =>
         l({ provinceId: msg.provId as number, provinceName: msg.name as string, countryId: c, bonusTokens: (msg.bonusTokens as number) ?? 20, tiles }),
       );
+    } else if (t === 'auth_state') {
+      if (Array.isArray(msg.badges)) {
+        authStore.set({
+          badges: msg.badges as string[],
+          activeBadge: typeof msg.activeBadge === 'string' ? msg.activeBadge : authStore.get().activeBadge,
+        });
+      }
+    } else if (t === 'badges_updated') {
+      const badges = Array.isArray(msg.badges) ? (msg.badges as string[]) : authStore.get().badges;
+      const activeBadge = typeof msg.activeBadge === 'string' ? msg.activeBadge : authStore.get().activeBadge;
+      authStore.set({ badges, activeBadge });
+    } else if (t === 'action_throttled') {
+      // Silent server rate-limit ack — never disconnect
+      return;
     } else if (t === 'chat_history' && Array.isArray(msg.messages)) {
       this.chatListeners.forEach((l) => l(msg.messages as ChatMessage[], true));
     } else if (t === 'chat_message') {
@@ -340,6 +360,7 @@ export class WebSocketGameStateAdapter extends LocalGameStateAdapter {
         id: String(msg.id ?? Date.now()),
         countryId: Number(msg.countryId ?? 0),
         name: String(msg.name ?? 'Commander'),
+        badge: typeof msg.badge === 'string' ? msg.badge : '',
         text: String(msg.text ?? ''),
         at: Number(msg.at ?? Date.now()),
       };

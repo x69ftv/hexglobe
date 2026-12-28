@@ -16,6 +16,7 @@ import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, statSyn
 import { dirname, extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
+import { BADGE_BY_ID, FOUNDER_USERNAMES, TESTER_WINDOW_OPEN } from '../shared/badges.js';
 import {
   COLLAPSE_COOLDOWN_MS,
   FORMABLES,
@@ -552,9 +553,13 @@ const server = http.createServer(async (req, res) => {
       }
       const salt = crypto.randomBytes(16).toString('hex');
       const hash = hashPassword(password, salt);
-      accountsDb.users[key] = { username, salt, hash, createdAt: Date.now() };
+      const badges = [];
+      if (TESTER_WINDOW_OPEN) badges.push('TESTER');
+      if (FOUNDER_USERNAMES.includes(key)) badges.push('FOUNDER');
+      const activeBadge = badges.includes('FOUNDER') ? 'FOUNDER' : badges[0] || '';
+      accountsDb.users[key] = { username, salt, hash, createdAt: Date.now(), badges, activeBadge };
       const token = createSessionToken(key);
-      sendJson(res, 201, { ok: true, token, username });
+      sendJson(res, 201, { ok: true, token, username, badges, activeBadge });
       return;
     }
 
@@ -568,8 +573,15 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 401, { ok: false, error: 'Invalid username or password.' });
         return;
       }
+      if (!Array.isArray(user.badges)) user.badges = [];
+      if (TESTER_WINDOW_OPEN && !user.badges.includes('TESTER')) user.badges.push('TESTER');
+      if (FOUNDER_USERNAMES.includes(key) && !user.badges.includes('FOUNDER')) user.badges.push('FOUNDER');
+      if (!user.activeBadge || !user.badges.includes(user.activeBadge)) {
+        user.activeBadge = user.badges.includes('FOUNDER') ? 'FOUNDER' : user.badges[0] || '';
+      }
+      saveAccounts();
       const token = createSessionToken(key);
-      sendJson(res, 200, { ok: true, token, username: user.username });
+      sendJson(res, 200, { ok: true, token, username: user.username, badges: user.badges, activeBadge: user.activeBadge });
       return;
     }
 
@@ -578,7 +590,27 @@ const server = http.createServer(async (req, res) => {
       const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
       const user = getUserByToken(token);
       if (!user) { sendJson(res, 401, { ok: false, error: 'Not signed in.' }); return; }
-      sendJson(res, 200, { ok: true, username: user.username });
+      const badges = Array.isArray(user.badges) ? user.badges : [];
+      const activeBadge = user.activeBadge || '';
+      sendJson(res, 200, { ok: true, username: user.username, badges, activeBadge });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/auth/badge') {
+      const authHeader = String(req.headers.authorization || '');
+      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const user = getUserByToken(token);
+      if (!user) { sendJson(res, 401, { ok: false, error: 'Not signed in.' }); return; }
+      const body = await readJsonBody(req);
+      const badgeId = String(body.badgeId ?? '').trim().toUpperCase();
+      const badges = Array.isArray(user.badges) ? user.badges : [];
+      if (badgeId !== '' && (!BADGE_BY_ID.has(badgeId) || !badges.includes(badgeId))) {
+        sendJson(res, 403, { ok: false, error: 'You have not unlocked this badge.' });
+        return;
+      }
+      user.activeBadge = badgeId;
+      saveAccounts();
+      sendJson(res, 200, { ok: true, badges, activeBadge: badgeId });
       return;
     }
 
@@ -846,13 +878,16 @@ wss.on('connection', async (socket, req) => {
       return;
     }
 
-    if (msg.t === 'claim') {
+    if (msg.t === 'claim' || msg.t === 'CAPTURE' || msg.t === 'ATTACK') {
       const i = msg.i | 0;
       const c = msg.c | 0;
       if (i < 0 || i >= tileCount || c < 1 || c > countryCount) return;
       const now = Date.now();
-      while (timestamps.length && now - timestamps[0] > RATE_LIMIT_WINDOW_MS) timestamps.shift();
-      if (timestamps.length >= RATE_LIMIT_MAX) return;
+      if (now - (meta.lastActionAt || 0) < 300) {
+        socket.send(JSON.stringify({ t: 'action_throttled', retryAfterMs: 300 - (now - (meta.lastActionAt || 0)) }));
+        return;
+      }
+      meta.lastActionAt = now;
       timestamps.push(now);
 
       // Server-enforced guest 40-troop energy bucket

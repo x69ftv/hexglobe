@@ -14,6 +14,7 @@ import {
   type GraphicsPreset,
 } from '../game/settings';
 import { useStore } from '../lib/store';
+import { SkipBack, SkipForward, Volume2, VolumeX } from 'lucide-react';
 import { IconClose } from './icons';
 
 type Tab = 'performance' | 'visuals' | 'audio';
@@ -189,6 +190,37 @@ export function SettingsModal({ game }: { game: GameController }) {
           {tab === 'audio' && (
             <>
               <ToggleRow label="War Instrumental Music" checked={music.enabled} onChange={(v) => warMusic.setEnabled(v)} />
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2">
+                <button
+                  onClick={() => { sound.tick(); warMusic.prevTrack(); }}
+                  className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20 active:scale-90"
+                  aria-label="Previous track"
+                >
+                  <SkipBack size={15} />
+                </button>
+                <div className="min-w-0 flex-1 text-center">
+                  <div className="truncate text-[12px] font-bold text-amber-200">
+                    {MUSIC_TRACKS[((music.trackIndex % MUSIC_TRACKS.length) + MUSIC_TRACKS.length) % MUSIC_TRACKS.length].title}
+                  </div>
+                  <div className="truncate text-[10px] text-white/45">
+                    {MUSIC_TRACKS[((music.trackIndex % MUSIC_TRACKS.length) + MUSIC_TRACKS.length) % MUSIC_TRACKS.length].mood}
+                  </div>
+                </div>
+                <button
+                  onClick={() => { sound.tick(); warMusic.nextTrack(); }}
+                  className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20 active:scale-90"
+                  aria-label="Next track"
+                >
+                  <SkipForward size={15} />
+                </button>
+                <button
+                  onClick={() => { sound.tick(); warMusic.toggle(); }}
+                  className="flex h-9 w-9 items-center justify-center rounded-full bg-amber-400/20 text-amber-200 hover:bg-amber-400/30 active:scale-90"
+                  aria-label={music.enabled ? 'Mute music' : 'Play music'}
+                >
+                  {music.enabled ? <Volume2 size={15} /> : <VolumeX size={15} />}
+                </button>
+              </div>
               <div>
                 <div className="mb-1.5 text-[11px] font-medium text-white/60">Soundtrack ({MUSIC_TRACKS.length} Tracks)</div>
                 <div className="grid grid-cols-2 gap-1.5">

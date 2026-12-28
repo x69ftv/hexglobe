@@ -95,7 +95,7 @@ function buildTierProfile(
       atmoSegsH: 24,
       starCount: 350,
       maxRipples: 8,
-      shieldIconCap: 120,
+      shieldIconCap: 2048,
     };
   }
   if (tier === 'mid-mobile') {
@@ -110,7 +110,7 @@ function buildTierProfile(
       atmoSegsH: 36,
       starCount: 800,
       maxRipples: 14,
-      shieldIconCap: 256,
+      shieldIconCap: 4096,
     };
   }
   return {
@@ -124,6 +124,6 @@ function buildTierProfile(
     atmoSegsH: 64,
     starCount: 1800,
     maxRipples: 24,
-    shieldIconCap: 512,
+    shieldIconCap: 8192,
   };
 }

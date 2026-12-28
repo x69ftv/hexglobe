@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { ChevronLeft, ChevronRight } from 'lucide-react';
+import { SkipBack, SkipForward } from 'lucide-react';
 import { sound } from '../audio/soundEngine';
 import { MUSIC_TRACKS, musicStore, warMusic } from '../audio/warMusic';
 import { authStore } from '../game/auth';
@@ -37,11 +37,11 @@ export function TopControls({ game }: { game: GameController }) {
         >
           <button
             onClick={() => { sound.tick(); warMusic.prevTrack(); }}
-            className="flex h-7 w-7 items-center justify-center rounded-full text-white/65 transition-colors hover:bg-white/10 hover:text-white active:scale-90"
+            className="flex h-7 w-7 items-center justify-center rounded-full text-white/70 transition-colors hover:bg-white/10 hover:text-white active:scale-90"
             title="Previous track"
             aria-label="Previous track"
           >
-            <ChevronLeft size={14} />
+            <SkipBack size={13} />
           </button>
           <button
             onClick={() => { sound.tick(); setMusicMenuOpen((v) => !v); }}
@@ -54,11 +54,11 @@ export function TopControls({ game }: { game: GameController }) {
           </button>
           <button
             onClick={() => { sound.tick(); warMusic.nextTrack(); }}
-            className="flex h-7 w-7 items-center justify-center rounded-full text-white/65 transition-colors hover:bg-white/10 hover:text-white active:scale-90"
+            className="flex h-7 w-7 items-center justify-center rounded-full text-white/70 transition-colors hover:bg-white/10 hover:text-white active:scale-90"
             title="Next track"
             aria-label="Next track"
           >
-            <ChevronRight size={14} />
+            <SkipForward size={13} />
           </button>
           <button
             onClick={() => { sound.tick(); warMusic.toggle(); }}

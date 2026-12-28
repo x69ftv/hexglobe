@@ -10,6 +10,11 @@
  */
 import { DurableObject } from 'cloudflare:workers';
 import {
+  BADGE_BY_ID,
+  FOUNDER_USERNAMES,
+  TESTER_WINDOW_OPEN,
+} from '../shared/badges.js';
+import {
   COLLAPSE_COOLDOWN_MS,
   FORMABLES,
   FORMABLE_BY_ID,
@@ -21,6 +26,8 @@ import {
 const SAVE_SHIELD_INTERVAL_MS = 20_000;
 const MAX_TILE_SHIELDS = 8;
 const PROVINCE_COOLDOWN_MS = 300_000;
+const ACTION_MIN_INTERVAL_MS = 300;
+const TILE_TICK_LOCK_MS = 150;
 const RATE_LIMIT_MAX = 35;
 const RATE_LIMIT_WINDOW_MS = 1000;
 const CHAT_COOLDOWN_MS = 2000;
@@ -30,6 +37,33 @@ const AUTH_MAX_TROOPS = 120;
 const VPN_CACHE_TTL_MS = 15 * 60_000;
 const ABILITY_POOL = ['bomb', 'fill', 'shield', 'shield', 'spear', 'overcharge'];
 const DUP_IP_MSG = 'Duplicate Session Blocked: Only 1 browser per IP is allowed.';
+
+function parseJsonArray(raw) {
+  try {
+    const parsed = JSON.parse(raw || '[]');
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
+  } catch { return []; }
+}
+
+function parseJsonObject(raw) {
+  try {
+    const parsed = JSON.parse(raw || '{}');
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch { return {}; }
+}
+
+function grantBadge(list, id) {
+  if (!BADGE_BY_ID.has(id) || list.includes(id)) return false;
+  list.push(id);
+  return true;
+}
+
+function defaultActiveBadge(badges, current) {
+  if (current && badges.includes(current)) return current;
+  if (badges.includes('FOUNDER')) return 'FOUNDER';
+  if (badges.includes('TESTER')) return 'TESTER';
+  return badges[0] || '';
+}
 
 const DATACENTER_ASN_RE =
   /\b(amazon|aws|google\s*cloud|microsoft|azure|digitalocean|linode|akamai\s*connected|vultr|ovh|hetzner|choopa|m247|nordvpn|expressvpn|surfshark|mullvad|proton|private\s*internet|oracle\s*cloud|contabo|leaseweb|datacamp|tzulo|hosting|datacenter|vpn|proxy)\b/i;
@@ -259,6 +293,32 @@ export class HexglobeRoom extends DurableObject {
       );
     `);
 
+    // Safe SQLite migrations preserving all existing accounts
+    try { this.sql.exec("ALTER TABLE accounts ADD COLUMN badges TEXT DEFAULT '[]'"); } catch { /* exists */ }
+    try { this.sql.exec("ALTER TABLE accounts ADD COLUMN active_badge TEXT DEFAULT ''"); } catch { /* exists */ }
+    try { this.sql.exec("ALTER TABLE accounts ADD COLUMN stats TEXT DEFAULT '{}'"); } catch { /* exists */ }
+
+    // Backfill TESTER & FOUNDER badges on existing SQLite accounts
+    try {
+      const existingRows = this.sql.exec('SELECT username_lower, badges, active_badge FROM accounts').toArray();
+      for (const row of existingRows) {
+        const badges = parseJsonArray(row.badges);
+        let changed = false;
+        if (TESTER_WINDOW_OPEN && grantBadge(badges, 'TESTER')) changed = true;
+        if (FOUNDER_USERNAMES.includes(row.username_lower) && grantBadge(badges, 'FOUNDER')) changed = true;
+        const active = defaultActiveBadge(badges, row.active_badge || '');
+        if (active !== (row.active_badge || '')) changed = true;
+        if (changed) {
+          this.sql.exec(
+            'UPDATE accounts SET badges = ?, active_badge = ? WHERE username_lower = ?',
+            JSON.stringify(badges),
+            active,
+            row.username_lower,
+          );
+        }
+      }
+    } catch { /* ignore on empty table */ }
+
     this.initPromise = null;
     this.initialized = false;
     this.tileCount = 0;
@@ -286,8 +346,11 @@ export class HexglobeRoom extends DurableObject {
     this.totalClaimed = 0;
     this.dirty = false;
 
-    // Rate limiting & VPN cache (ephemeral per wake; IP lock lives on socket attachments!)
+    // Rate limiting, anti-spam tick locks & VPN cache
     this.rateWindows = new Map(); // clientId -> number[]
+    this.lastActionByClient = new Map(); // clientId -> timestamp ms
+    this.tileTickLocks = new Map(); // tileIdx -> timestamp ms
+    this.tileOwners = new Map(); // tileIdx -> username (registered players for DEFENDER progress)
     this.vpnCache = new Map(); // ip -> { blocked, reason, expiresAt }
     this.nextClientId = 1;
 
@@ -513,17 +576,94 @@ export class HexglobeRoom extends DurableObject {
   }
 
   // -------------------------------------------------------------------------
-  // SQLite Account Helpers
+  // SQLite Account & Badge Helpers
   // -------------------------------------------------------------------------
   _getUserByToken(token) {
     if (!token || typeof token !== 'string') return null;
     const rows = this.sql
       .exec(
-        'SELECT a.username, a.username_lower FROM sessions s JOIN accounts a ON s.username_lower = a.username_lower WHERE s.token = ? LIMIT 1',
+        'SELECT a.username, a.username_lower, a.badges, a.active_badge, a.stats FROM sessions s JOIN accounts a ON s.username_lower = a.username_lower WHERE s.token = ? LIMIT 1',
         token,
       )
       .toArray();
-    return rows[0] ?? null;
+    const row = rows[0];
+    if (!row) return null;
+    const badges = parseJsonArray(row.badges);
+    const activeBadge = defaultActiveBadge(badges, row.active_badge || '');
+    return { username: row.username, username_lower: row.username_lower, badges, activeBadge, stats: parseJsonObject(row.stats) };
+  }
+
+  _applyLocalBadgeProgress(username, eventType, extra = {}) {
+    if (!username) return null;
+    const key = String(username).toLowerCase();
+    const rows = this.sql
+      .exec('SELECT username, badges, active_badge, stats FROM accounts WHERE username_lower = ? LIMIT 1', key)
+      .toArray();
+    const row = rows[0];
+    if (!row) return null;
+
+    const badges = parseJsonArray(row.badges);
+    const stats = parseJsonObject(row.stats);
+    const newlyUnlocked = [];
+    const unlock = (id) => { if (grantBadge(badges, id)) newlyUnlocked.push(id); };
+
+    if (eventType === 'formed_empire') {
+      stats.xp = (stats.xp || 0) + 120;
+      unlock('EMPEROR');
+      if (extra.formableId === 'median_empire') unlock('MEDIAN');
+    } else if (eventType === 'province_captured') {
+      stats.provinces = (stats.provinces || 0) + 1;
+      stats.xp = (stats.xp || 0) + 25;
+      if (stats.provinces >= 50) unlock('CONQUEROR');
+    } else if (eventType === 'quiz_correct') {
+      stats.quizzes = (stats.quizzes || 0) + 1;
+      stats.xp = (stats.xp || 0) + 20;
+      if (stats.quizzes >= 10) unlock('SCHOLAR');
+    } else if (eventType === 'shield_block') {
+      stats.blocks = (stats.blocks || 0) + 1;
+      stats.xp = (stats.xp || 0) + 10;
+      if (stats.blocks >= 25) unlock('DEFENDER');
+    }
+
+    const level = 1 + Math.floor((stats.xp || 0) / 100);
+    if (level >= 10) unlock('VETERAN');
+
+    const activeBadge = defaultActiveBadge(badges, row.active_badge || '');
+    this.sql.exec(
+      'UPDATE accounts SET badges = ?, active_badge = ?, stats = ? WHERE username_lower = ?',
+      JSON.stringify(badges),
+      activeBadge,
+      JSON.stringify(stats),
+      key,
+    );
+    return { badges, activeBadge, newlyUnlocked, level };
+  }
+
+  async _recordBadgeProgress(username, eventType, extra = {}, notifySocket = null) {
+    if (!username || /^guest_\d{5}$/.test(username)) return null;
+    try {
+      const authStub = this.env.HEXGLOBE_ROOM.get(this.env.HEXGLOBE_ROOM.idFromName('global-globe'));
+      const res = await authStub.fetch('https://auth.local/api/auth/progress', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, eventType, extra }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.ok && data.newlyUnlocked?.length > 0 && notifySocket) {
+          try {
+            notifySocket.send(JSON.stringify({
+              t: 'badges_updated',
+              badges: data.badges,
+              activeBadge: data.activeBadge,
+              newlyUnlocked: data.newlyUnlocked,
+            }));
+          } catch { /* ignore */ }
+        }
+        return data;
+      }
+    } catch { /* ignore */ }
+    return null;
   }
 
   async _verifyToken(token) {
@@ -537,10 +677,51 @@ export class HexglobeRoom extends DurableObject {
       });
       if (res.ok) {
         const data = await res.json();
-        if (data && data.ok && data.username) return { username: data.username };
+        if (data && data.ok && data.username) {
+          return {
+            username: data.username,
+            badges: Array.isArray(data.badges) ? data.badges : [],
+            activeBadge: typeof data.activeBadge === 'string' ? data.activeBadge : '',
+          };
+        }
       }
     } catch { /* ignore */ }
     return null;
+  }
+
+  _checkActionThrottle(socket, meta, tileIdx = -1) {
+    const now = Date.now();
+    const lastAt = this.lastActionByClient.get(meta.id) || 0;
+    if (now - lastAt < ACTION_MIN_INTERVAL_MS) {
+      try {
+        socket.send(JSON.stringify({
+          t: 'action_throttled',
+          retryAfterMs: ACTION_MIN_INTERVAL_MS - (now - lastAt),
+        }));
+      } catch { /* ignore */ }
+      return false;
+    }
+    if (tileIdx >= 0) {
+      const lockedAt = this.tileTickLocks.get(tileIdx) || 0;
+      if (now - lockedAt < TILE_TICK_LOCK_MS) {
+        try {
+          socket.send(JSON.stringify({
+            t: 'action_throttled',
+            retryAfterMs: TILE_TICK_LOCK_MS - (now - lockedAt),
+            tile: tileIdx,
+          }));
+        } catch { /* ignore */ }
+        return false;
+      }
+      this.tileTickLocks.set(tileIdx, now);
+      if (this.tileTickLocks.size > 4000) {
+        for (const [k, v] of this.tileTickLocks.entries()) {
+          if (now - v > 2000) this.tileTickLocks.delete(k);
+        }
+      }
+    }
+    this.lastActionByClient.set(meta.id, now);
+    return true;
   }
 
   _createSessionToken(userLower) {
@@ -592,10 +773,14 @@ export class HexglobeRoom extends DurableObject {
     return Array.from(this.contributors.values()).sort((a, b) => b.clicks - a.clicks).slice(0, limit);
   }
 
-  _recordContrib(c, n = 1) {
+  _recordContrib(c, n = 1, badge = '') {
     const prev = this.contributors.get(c);
-    if (prev) prev.clicks += n;
-    else this.contributors.set(c, { countryId: c, clicks: n });
+    if (prev) {
+      prev.clicks += n;
+      if (badge) prev.badge = badge;
+    } else {
+      this.contributors.set(c, { countryId: c, clicks: n, badge });
+    }
   }
 
   _broadcastPresence() {
@@ -634,19 +819,25 @@ export class HexglobeRoom extends DurableObject {
     }
   }
 
-  _hitOrClaimTile(i, c) {
+  _hitOrClaimTile(i, c, actorMeta = null) {
     if (i < 0 || i >= this.tileCount || c < 1 || c > this.countryCount) return { kind: 'invalid' };
     const prev = this.board[i];
     if (prev > 0 && prev !== c && this.shields[i] > 0) {
       this.shields[i]--;
       this.dirty = true;
+      const defender = this.tileOwners.get(i);
+      if (defender && defender !== actorMeta?.username) {
+        void this._recordBadgeProgress(defender, 'shield_block');
+      }
       return { kind: 'shield_hit', remaining: this.shields[i] };
     }
+    let conqueredProvince = false;
     if (prev !== c) {
       if (prev > 0) this.counts[prev]--;
       else this.totalClaimed++;
       this.counts[c]++;
       this.board[i] = c;
+      if (actorMeta && !actorMeta.isGuest) this.tileOwners.set(i, actorMeta.username);
       this.dirty = true;
 
       const pi = this.provinceIndices[i];
@@ -673,6 +864,7 @@ export class HexglobeRoom extends DurableObject {
                   this.shields[ti] = Math.min(MAX_TILE_SHIELDS, this.shields[ti] + 2);
                 }
               }
+              conqueredProvince = true;
               this._broadcast({ t: 'province_conquered', provId: pi, name: pDef?.name ?? 'Province', c, bonusTokens, tiles });
             }
           }
@@ -683,8 +875,8 @@ export class HexglobeRoom extends DurableObject {
 
       if (prev > 0) this._checkCollapseForCountry(prev);
     }
-    this._recordContrib(c, 1);
-    return { kind: 'claimed' };
+    this._recordContrib(c, 1, actorMeta?.activeBadge || '');
+    return { kind: 'claimed', conqueredProvince };
   }
 
   _runShieldSupplyDrop() {
@@ -875,8 +1067,18 @@ export class HexglobeRoom extends DurableObject {
     }
 
     if (pathname.startsWith('/api/auth/')) {
-      const vpn = await this._checkVpnOrProxy(request, identity.ip);
-      if (vpn.blocked) return jsonResponse({ ok: false, error: vpn.reason }, 403);
+      // Internal DO-to-DO progress hook (never exposed to public internet)
+      if (request.method === 'POST' && pathname === '/api/auth/progress' && url.hostname === 'auth.local') {
+        const body = await request.json().catch(() => ({}));
+        const res = this._applyLocalBadgeProgress(body.username, body.eventType, body.extra || {});
+        if (!res) return jsonResponse({ ok: false }, 404);
+        return jsonResponse({ ok: true, ...res });
+      }
+
+      if (url.hostname !== 'auth.local') {
+        const vpn = await this._checkVpnOrProxy(request, identity.ip);
+        if (vpn.blocked) return jsonResponse({ ok: false, error: vpn.reason }, 403);
+      }
 
       if (request.method === 'POST' && pathname === '/api/auth/register') {
         const body = await request.json().catch(() => ({}));
@@ -892,18 +1094,26 @@ export class HexglobeRoom extends DurableObject {
         const existing = this.sql.exec('SELECT 1 FROM accounts WHERE username_lower = ? LIMIT 1', key).toArray();
         if (existing.length > 0) return jsonResponse({ ok: false, error: 'Username is already taken.' }, 409);
 
+        const badges = [];
+        if (TESTER_WINDOW_OPEN) grantBadge(badges, 'TESTER');
+        if (FOUNDER_USERNAMES.includes(key)) grantBadge(badges, 'FOUNDER');
+        const activeBadge = defaultActiveBadge(badges, '');
+
         const salt = randomHex(16);
         const hash = await hashPassword(password, salt);
         this.sql.exec(
-          'INSERT INTO accounts (username_lower, username, salt, hash, created_at) VALUES (?, ?, ?, ?, ?)',
+          'INSERT INTO accounts (username_lower, username, salt, hash, created_at, badges, active_badge, stats) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
           key,
           username,
           salt,
           hash,
           Date.now(),
+          JSON.stringify(badges),
+          activeBadge,
+          '{}',
         );
         const token = this._createSessionToken(key);
-        return jsonResponse({ ok: true, token, username }, 201);
+        return jsonResponse({ ok: true, token, username, badges, activeBadge }, 201);
       }
 
       if (request.method === 'POST' && pathname === '/api/auth/login') {
@@ -912,14 +1122,23 @@ export class HexglobeRoom extends DurableObject {
         const password = String(body.password ?? '');
         const key = username.toLowerCase();
         const rows = this.sql
-          .exec('SELECT username, salt, hash FROM accounts WHERE username_lower = ? LIMIT 1', key)
+          .exec('SELECT username, salt, hash, badges, active_badge FROM accounts WHERE username_lower = ? LIMIT 1', key)
           .toArray();
         const user = rows[0];
         if (!user || !(await verifyPassword(password, user.salt, user.hash))) {
           return jsonResponse({ ok: false, error: 'Invalid username or password.' }, 401);
         }
+        const badges = parseJsonArray(user.badges);
+        let changed = false;
+        if (TESTER_WINDOW_OPEN && grantBadge(badges, 'TESTER')) changed = true;
+        if (FOUNDER_USERNAMES.includes(key) && grantBadge(badges, 'FOUNDER')) changed = true;
+        const activeBadge = defaultActiveBadge(badges, user.active_badge || '');
+        if (activeBadge !== (user.active_badge || '')) changed = true;
+        if (changed) {
+          this.sql.exec('UPDATE accounts SET badges = ?, active_badge = ? WHERE username_lower = ?', JSON.stringify(badges), activeBadge, key);
+        }
         const token = this._createSessionToken(key);
-        return jsonResponse({ ok: true, token, username: user.username });
+        return jsonResponse({ ok: true, token, username: user.username, badges, activeBadge });
       }
 
       if (request.method === 'GET' && pathname === '/api/auth/me') {
@@ -927,7 +1146,21 @@ export class HexglobeRoom extends DurableObject {
         const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
         const user = this._getUserByToken(token);
         if (!user) return jsonResponse({ ok: false, error: 'Not signed in.' }, 401);
-        return jsonResponse({ ok: true, username: user.username });
+        return jsonResponse({ ok: true, username: user.username, badges: user.badges, activeBadge: user.activeBadge });
+      }
+
+      if (request.method === 'POST' && pathname === '/api/auth/badge') {
+        const auth = request.headers.get('authorization') || '';
+        const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+        const user = this._getUserByToken(token);
+        if (!user) return jsonResponse({ ok: false, error: 'Not signed in.' }, 401);
+        const body = await request.json().catch(() => ({}));
+        const badgeId = String(body.badgeId ?? '').trim().toUpperCase();
+        if (badgeId !== '' && !user.badges.includes(badgeId)) {
+          return jsonResponse({ ok: false, error: 'You have not unlocked this badge.' }, 403);
+        }
+        this.sql.exec('UPDATE accounts SET active_badge = ? WHERE username_lower = ?', badgeId, user.username_lower);
+        return jsonResponse({ ok: true, badges: user.badges, activeBadge: badgeId });
       }
 
       if (request.method === 'POST' && pathname === '/api/auth/logout') {
@@ -1004,6 +1237,8 @@ export class HexglobeRoom extends DurableObject {
       connectedAt: Date.now(),
       isGuest: true,
       username: defaultGuest,
+      badges: [],
+      activeBadge: '',
       maxTroops: GUEST_MAX_TROOPS,
       troops: GUEST_MAX_TROOPS,
       lastTroopAt: Date.now(),
@@ -1080,12 +1315,16 @@ export class HexglobeRoom extends DurableObject {
       if (user) {
         meta.isGuest = false;
         meta.username = user.username;
+        meta.badges = user.badges || [];
+        meta.activeBadge = user.activeBadge || '';
         meta.maxTroops = AUTH_MAX_TROOPS;
         meta.troops = Math.max(meta.troops, 80);
       } else {
         meta.isGuest = true;
         const requested = String(msg.guestName || '');
         if (/^guest_\d{5}$/.test(requested)) meta.username = requested;
+        meta.badges = [];
+        meta.activeBadge = '';
         meta.maxTroops = GUEST_MAX_TROOPS;
         meta.troops = Math.min(meta.troops, GUEST_MAX_TROOPS);
       }
@@ -1094,24 +1333,34 @@ export class HexglobeRoom extends DurableObject {
         t: 'auth_state',
         isGuest: meta.isGuest,
         username: meta.username,
+        badges: meta.badges,
+        activeBadge: meta.activeBadge,
         maxTroops: meta.maxTroops,
       }));
-    } else if (msg.t === 'claim') {
+    } else if (msg.t === 'set_badge') {
+      const badgeId = String(msg.badgeId || '').trim().toUpperCase();
+      if (!meta.isGuest && (badgeId === '' || (meta.badges || []).includes(badgeId))) {
+        meta.activeBadge = badgeId;
+        metaDirty = true;
+      }
+    } else if (msg.t === 'claim' || msg.t === 'CAPTURE' || msg.t === 'ATTACK') {
       const i = msg.i | 0;
       const c = msg.c | 0;
       if (i >= 0 && i < this.tileCount && c >= 1 && c <= this.countryCount) {
-        const now = Date.now();
-        let arr = this.rateWindows.get(meta.id);
-        if (!arr) { arr = []; this.rateWindows.set(meta.id, arr); }
-        while (arr.length && now - arr[0] > RATE_LIMIT_WINDOW_MS) arr.shift();
-        if (arr.length < RATE_LIMIT_MAX) {
-          arr.push(now);
+        if (this._checkActionThrottle(socket, meta, i)) {
           rechargeTroops();
           if (meta.troops >= 1) {
+            // Deduct troop cost atomically BEFORE mutating tile state
             meta.troops = Math.max(0, meta.troops - 1);
-            const res = this._hitOrClaimTile(i, c);
-            if (res.kind === 'claimed') this._broadcast({ t: 'claim', i, c }, socket);
-            else if (res.kind === 'shield_hit') this._broadcast({ t: 'shield_hit', i, shields: res.remaining, c });
+            const res = this._hitOrClaimTile(i, c, meta);
+            if (res.kind === 'claimed') {
+              this._broadcast({ t: 'claim', i, c }, socket);
+              if (res.conqueredProvince && !meta.isGuest) {
+                void this._recordBadgeProgress(meta.username, 'province_captured', {}, socket);
+              }
+            } else if (res.kind === 'shield_hit') {
+              this._broadcast({ t: 'shield_hit', i, shields: res.remaining, c });
+            }
           }
         }
       }
@@ -1142,6 +1391,9 @@ export class HexglobeRoom extends DurableObject {
             this.dirty = true;
             this._saveStateToSql(true);
             this._broadcast({ t: 'formation_formed', countryId: cid, ...record, byName: meta.username });
+            if (!meta.isGuest) {
+              void this._recordBadgeProgress(meta.username, 'formed_empire', { formableId: def.id }, socket);
+            }
           }
         }
       }
@@ -1150,35 +1402,58 @@ export class HexglobeRoom extends DurableObject {
       const c = msg.c | 0;
       const tiles = Array.isArray(msg.tiles) ? msg.tiles.slice(0, 20).map((x) => x | 0) : [];
       if (c >= 1 && c <= this.countryCount && target >= 0 && target < this.tileCount) {
-        const claimed = [];
-        const shieldHits = [];
-        for (const idx of tiles) {
-          const res = this._hitOrClaimTile(idx, c);
-          if (res.kind === 'claimed') claimed.push(idx);
-          else if (res.kind === 'shield_hit') shieldHits.push([idx, res.remaining]);
+        if (this._checkActionThrottle(socket, meta, target)) {
+          const claimed = [];
+          const shieldHits = [];
+          for (const idx of tiles) {
+            const res = this._hitOrClaimTile(idx, c, meta);
+            if (res.kind === 'claimed') {
+              claimed.push(idx);
+              if (res.conqueredProvince && !meta.isGuest) {
+                void this._recordBadgeProgress(meta.username, 'province_captured', {}, socket);
+              }
+            } else if (res.kind === 'shield_hit') {
+              shieldHits.push([idx, res.remaining]);
+            }
+          }
+          this._broadcast({ t: 'ability_bomb', target, claimed, shieldHits, c });
         }
-        this._broadcast({ t: 'ability_bomb', target, claimed, shieldHits, c });
       }
-    } else if (msg.t === 'ability_shield') {
+    } else if (msg.t === 'ability_shield' || msg.t === 'REINFORCE') {
       const i = msg.i | 0;
       const c = msg.c | 0;
-      if (i >= 0 && i < this.tileCount && c >= 1 && c <= this.countryCount && this.board[i] === c && this.shields[i] < MAX_TILE_SHIELDS) {
-        this.shields[i]++;
-        this.dirty = true;
-        this._broadcast({ t: 'ability_shield', i, shields: this.shields[i], c });
+      if (i >= 0 && i < this.tileCount && c >= 1 && c <= this.countryCount) {
+        if (this._checkActionThrottle(socket, meta, i)) {
+          rechargeTroops();
+          if (this.board[i] === c && this.shields[i] < MAX_TILE_SHIELDS && meta.troops >= 1) {
+            meta.troops = Math.max(0, meta.troops - 1);
+            this.shields[i]++;
+            if (!meta.isGuest) this.tileOwners.set(i, meta.username);
+            this.dirty = true;
+            this._broadcast({ t: 'ability_shield', i, shields: this.shields[i], c });
+          }
+        }
       }
     } else if (msg.t === 'ability_spear') {
       const c = msg.c | 0;
       const tiles = Array.isArray(msg.tiles) ? msg.tiles.slice(0, 6).map((x) => x | 0) : [];
-      if (c >= 1 && c <= this.countryCount) {
-        const claimed = [];
-        const shieldHits = [];
-        for (const idx of tiles) {
-          const res = this._hitOrClaimTile(idx, c);
-          if (res.kind === 'claimed') claimed.push(idx);
-          else if (res.kind === 'shield_hit') shieldHits.push([idx, res.remaining]);
+      if (c >= 1 && c <= this.countryCount && tiles.length > 0) {
+        if (this._checkActionThrottle(socket, meta, tiles[0])) {
+          const claimed = [];
+          const shieldHits = [];
+          for (const idx of tiles) {
+            const res = this._hitOrClaimTile(idx, c, meta);
+            if (res.kind === 'claimed') {
+              claimed.push(idx);
+              if (res.conqueredProvince && !meta.isGuest) {
+                void this._recordBadgeProgress(meta.username, 'province_captured', {}, socket);
+              }
+            } else if (res.kind === 'shield_hit') {
+              shieldHits.push([idx, res.remaining]);
+            }
+          }
+          this._broadcast({ t: 'ability_spear', claimed, shieldHits, c });
         }
-        this._broadcast({ t: 'ability_spear', claimed, shieldHits, c });
       }
     } else if (msg.t === 'chat_send') {
       if (meta.isGuest) {
@@ -1197,6 +1472,7 @@ export class HexglobeRoom extends DurableObject {
               id: `m${this.chatSeq++}`,
               countryId: Math.max(1, Math.min(this.countryCount, Number(msg.countryId) || 1)),
               name: meta.username,
+              badge: meta.activeBadge || '',
               text,
               at: now,
             };
@@ -1223,7 +1499,10 @@ export class HexglobeRoom extends DurableObject {
       if (p && qIdx === this.activeMega.qIdx && !p.answers.has(qIdx)) {
         p.answers.add(qIdx);
         const correct = this.activeMega.questions[qIdx]?.answer === (msg.choice | 0);
-        if (correct) p.score++;
+        if (correct) {
+          p.score++;
+          if (!meta.isGuest) void this._recordBadgeProgress(meta.username, 'quiz_correct', {}, socket);
+        }
         socket.send(JSON.stringify({
           t: 'mega_answer_ack',
           eventId: this.activeMega.eventId,
@@ -1247,6 +1526,7 @@ export class HexglobeRoom extends DurableObject {
     const meta = socket.deserializeAttachment();
     if (meta && !meta.rejected) {
       this.rateWindows.delete(meta.id);
+      this.lastActionByClient.delete(meta.id);
       if (this.activeMega) this.activeMega.participants.delete(meta.id);
       this._saveStateToSql(false);
       this._broadcastPresence();
