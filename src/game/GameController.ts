@@ -1,61 +1,546 @@
 import { gridDisk } from 'h3-js';
 import { sound } from '../audio/soundEngine';
-import type { BotSimulator } from './BotSimulator';
+import {
+  ABILITY_BY_ID,
+  getBombTiles,
+  getShieldPreviewTiles,
+  getSpearTiles,
+  MAX_TILE_SHIELDS,
+  OVERCHARGE_DURATION_MS,
+  type AbilityId,
+} from './abilities';
+import { BotSimulator } from './BotSimulator';
 import type { RippleStyle, ThemeId } from './cosmetics';
-import { factionById } from './factions';
-import type { GameStateAdapter } from './GameStateAdapter';
-import { profileStore, sessionStore, type Profile } from './profile';
-import { isQuestComplete, QUESTS } from './quests';
-import type { FactionId } from './types';
+import {
+  addTokens,
+  claimMilestone,
+  computeRegenRate,
+  consumeAbility,
+  economyStore,
+  getMaxClicks,
+  recordCaptureDrip,
+  tickHoldDrip,
+  type MilestoneTiers,
+} from './economy';
+import { countryIdOf, FACTIONS, factionByCountryId, factionById, factionRgb } from './factions';
+import {
+  LocalGameStateAdapter,
+  type ClaimListener,
+  type GameStateAdapter,
+  type ShieldListener,
+  type SnapshotListener,
+} from './GameStateAdapter';
+import { profileStore, sessionStore, type Profile, type Toast } from './profile';
+import { QuizController } from './QuizController';
+import { loadSinglePlayerSlot, saveSinglePlayerSlot, type Difficulty, type SaveSlotId } from './saveManager';
+import { settingsStore } from './settings';
+import type { ClaimEvent, FactionId, LandData, ProvinceConqueredEvent } from './types';
+import { WebSocketGameStateAdapter, type AbilityBroadcastListener, type ChatMessage } from './WebSocketGameStateAdapter';
+import type { RGB } from '../lib/color';
 
 export const STREAK_WINDOW_MS = 1100;
 const TERRITORY_SCAN_CAP = 600;
+const AUTOSAVE_INTERVAL_MS = 30_000;
 
 export interface TapResult {
   factionId: FactionId;
   streak: number;
   captured: boolean;
+  hitShield?: boolean;
+  bombUsed?: boolean;
+  spearUsed?: boolean;
+  shieldUsed?: boolean;
+  tiles?: number[];
+}
+
+export interface FxCallbacks {
+  getCenters: () => Float32Array;
+  getAimDir: () => [number, number, number] | null;
+  spawnBombShockwave: (tileIndex: number, color: RGB) => void;
+  spawnSpark: (tileIndex: number) => void;
+  setPreview: (tiles: number[], mode: 0 | 1 | 2 | 3) => void;
 }
 
 let toastId = 1;
+let flySeq = 1;
+let localEventSeq = 1;
 
-/** Orchestrates input -> state -> feedback. Owns no rendering. */
 export class GameController {
+  readonly localAdapter: LocalGameStateAdapter;
+  readonly remoteAdapter: WebSocketGameStateAdapter;
+  readonly bots: BotSimulator;
+  readonly quizzes: QuizController;
+  private activeAdapter: GameStateAdapter;
+  private readonly claimSubscribers = new Set<ClaimListener>();
+  private readonly snapshotSubscribers = new Set<SnapshotListener>();
+  private readonly shieldSubscribers = new Set<ShieldListener>();
+  private readonly abilityFxSubscribers = new Set<AbilityBroadcastListener>();
+  private adapterUnsubs: (() => void)[] = [];
+  private statusUnsub: (() => void) | null = null;
+  private autoSaveTimer: ReturnType<typeof setInterval> | undefined;
+  private regenTimer: ReturnType<typeof setInterval> | undefined;
+  private lastRegenAt = performance.now();
   private lastTapAt = 0;
   private streakTimer: ReturnType<typeof setTimeout> | undefined;
+  private fx: FxCallbacks | null = null;
 
-  constructor(
-    readonly adapter: GameStateAdapter,
-    readonly bots: BotSimulator,
-  ) {
+  constructor(readonly land: LandData) {
+    this.localAdapter = new LocalGameStateAdapter(land);
+    this.remoteAdapter = new WebSocketGameStateAdapter(land);
+    this.bots = new BotSimulator(this.localAdapter, () => profileStore.get().factionId);
+    this.quizzes = new QuizController(this.remoteAdapter);
+    this.activeAdapter = this.localAdapter;
+
     const p = profileStore.get();
-    sound.setMuted(p.muted);
-    bots.setEnabled(p.botsEnabled);
-    if (!p.factionId) sessionStore.set({ pickerOpen: true });
-  }
-
-  get land() {
-    return this.adapter.land;
-  }
-
-  handleTap(tileIndex: number): TapResult | null {
-    const p = profileStore.get();
-    const fid = p.factionId;
-    if (!fid) {
-      sessionStore.set({ pickerOpen: true });
-      return null;
+    if (!p.factionId || !factionById(p.factionId)) {
+      const preferred = FACTIONS.find((f) => f.code === 'us') ?? FACTIONS[0];
+      if (preferred) profileStore.set({ factionId: preferred.id });
     }
 
+    sound.setMuted(p.muted);
+    sound.setVolume(settingsStore.get().masterVolume);
+    this.attachAdapter(this.localAdapter);
+    this.startRegenLoop();
+
+    (window as unknown as Record<string, unknown>).__hexglobe = {
+      triggerSoloQuiz: () => this.quizzes.triggerSoloQuiz(),
+      triggerMegaQuiz: (cdMs?: number, qMs?: number) => this.quizzes.triggerMegaQuiz(cdMs, qMs),
+      grantTokens: (n: number) => addTokens(n),
+      getState: () => ({
+        session: sessionStore.get(),
+        economy: economyStore.get(),
+        profile: profileStore.get(),
+        totalClaimed: this.activeAdapter.totalClaimed(),
+      }),
+      getAdapter: () => this.activeAdapter,
+    };
+  }
+
+  get adapter(): GameStateAdapter { return this.activeAdapter; }
+
+  registerFx(fx: FxCallbacks | null): void { this.fx = fx; }
+
+  subscribeClaims(listener: ClaimListener): () => void {
+    this.claimSubscribers.add(listener);
+    return () => this.claimSubscribers.delete(listener);
+  }
+  subscribeSnapshot(listener: SnapshotListener): () => void {
+    this.snapshotSubscribers.add(listener);
+    return () => this.snapshotSubscribers.delete(listener);
+  }
+  subscribeShields(listener: ShieldListener): () => void {
+    this.shieldSubscribers.add(listener);
+    return () => this.shieldSubscribers.delete(listener);
+  }
+  subscribeAbilityFx(listener: AbilityBroadcastListener): () => void {
+    this.abilityFxSubscribers.add(listener);
+    return () => this.abilityFxSubscribers.delete(listener);
+  }
+
+  private attachAdapter(next: GameStateAdapter): void {
+    this.adapterUnsubs.forEach((u) => u());
+    this.adapterUnsubs = [];
+    this.statusUnsub?.();
+    this.statusUnsub = null;
+
+    this.activeAdapter = next;
+    this.adapterUnsubs.push(
+      next.subscribe((events: ClaimEvent[]) => this.claimSubscribers.forEach((l) => l(events))),
+      next.subscribeSnapshot(() => this.snapshotSubscribers.forEach((l) => l())),
+      next.subscribeShields(() => this.shieldSubscribers.forEach((l) => l())),
+      next.subscribeProvinceConquered((ev) => this.handleProvinceConquered(ev)),
+    );
+    if (next instanceof WebSocketGameStateAdapter) {
+      this.statusUnsub = next.subscribeStatus((connection) => sessionStore.set({ connection }));
+      this.adapterUnsubs.push(
+        next.subscribeAbilityBroadcast((ev) => this.abilityFxSubscribers.forEach((l) => l(ev))),
+        next.subscribeChat((msgs, isHistory) => {
+          sessionStore.set((s) => {
+            if (isHistory) return { chatMessages: msgs.slice(-100), chatUnread: 0 };
+            const combined = [...s.chatMessages, ...msgs].slice(-100);
+            return { chatMessages: combined, chatUnread: s.chatOpen ? 0 : s.chatUnread + msgs.length };
+          });
+        }),
+      );
+    } else {
+      sessionStore.set({ connection: { status: 'offline', online: 0 } });
+    }
+    this.snapshotSubscribers.forEach((l) => l());
+    this.shieldSubscribers.forEach((l) => l());
+  }
+
+  private handleProvinceConquered(ev: ProvinceConqueredEvent): void {
+    const f = factionByCountryId(ev.countryId);
+    const myCid = countryIdOf(profileStore.get().factionId);
+    if (ev.countryId === myCid) {
+      addTokens(ev.bonusTokens);
+      profileStore.set((p) => ({ provincesConquered: p.provincesConquered + 1 }));
+      sound.chime();
+      this.pushToast(
+        `Province Secured: ${ev.provinceName}`,
+        `+${ev.bonusTokens} Tokens · +1 Shield on all ${ev.tiles.length} tiles`,
+        'province',
+      );
+    }
+    this.addEventFeed(ev.countryId, f?.name ?? 'Empire', `secured ${ev.provinceName} (+${ev.bonusTokens} Tokens)`);
+  }
+
+  addEventFeed(countryId: number, name: string, text: string): void {
+    const msg: ChatMessage = { id: `ev-${localEventSeq++}`, countryId, name, text, at: Date.now(), system: true };
+    sessionStore.set((s) => ({
+      chatMessages: [...s.chatMessages, msg].slice(-100),
+      chatUnread: s.chatOpen ? 0 : s.chatUnread + 1,
+    }));
+  }
+
+  toggleChat(): void {
+    sessionStore.set((s) => ({ chatOpen: !s.chatOpen, chatUnread: !s.chatOpen ? 0 : s.chatUnread }));
+    sound.tick();
+  }
+
+  sendChatMessage(text: string): boolean {
+    const s = sessionStore.get();
+    const now = Date.now();
+    if (s.mode !== 'multiplayer' || now < s.chatCooldownUntil) return false;
+    const clean = text.trim().slice(0, 200);
+    if (!clean) return false;
+    const p = profileStore.get();
+    if (!p.factionId) return false;
+    this.remoteAdapter.sendChat(clean, p.playerName || 'Commander', p.factionId);
+    sessionStore.set({ chatCooldownUntil: now + 2000 });
+    return true;
+  }
+
+  // Click Energy & Underdog Regen -----------------------------------------------------
+
+  private startRegenLoop(): void {
+    this.lastRegenAt = performance.now();
+    this.regenTimer = setInterval(() => {
+      const now = performance.now();
+      const dt = Math.min((now - this.lastRegenAt) / 1000, 0.5);
+      this.lastRegenAt = now;
+
+      const s = sessionStore.get();
+      const e = economyStore.get();
+      const maxClicks = getMaxClicks(e);
+      const fid = profileStore.get().factionId;
+      const cid = countryIdOf(fid);
+      const owned = cid > 0 ? this.activeAdapter.countsByCountryId()[cid] : 0;
+      const weightedValue = cid > 0 ? this.activeAdapter.valueByCountryId()[cid] : 0;
+      const share = owned / Math.max(1, this.land.cells.length);
+      const regen = computeRegenRate(share, e.regenLevel, now < s.overchargeUntil);
+
+      const nextClicks = Math.min(maxClicks, s.clicks + regen.total * dt);
+      if (
+        Math.abs(nextClicks - s.clicks) > 0.01 ||
+        s.maxClicks !== maxClicks ||
+        Math.abs(s.regenRate - regen.total) > 0.005 ||
+        Math.abs(s.underdogBoost - regen.underdogBoost) > 0.005
+      ) {
+        sessionStore.set({ clicks: nextClicks, maxClicks, regenRate: regen.total, underdogBoost: regen.underdogBoost });
+      }
+      if (s.mode !== 'menu') tickHoldDrip(weightedValue, dt);
+    }, 100);
+  }
+
+  // Mode Transitions ------------------------------------------------------------------
+
+  startGlobalMultiplayer(): void {
+    this.stopAutoSave();
+    this.bots.setEnabled(false);
+    sessionStore.set({ chatMessages: [], chatUnread: 0 });
+    this.attachAdapter(this.remoteAdapter);
+    void this.remoteAdapter.connect();
+    const maxClicks = getMaxClicks();
+    sessionStore.set({
+      mode: 'multiplayer', activeSlot: null, pauseOpen: false, armedAbility: null,
+      streak: 0, lastSavedAt: null, clicks: maxClicks, maxClicks,
+    });
+    this.fx?.setPreview([], 0);
+    this.flyToFaction();
+    sound.tick();
+  }
+
+  startNewSinglePlayer(slot: SaveSlotId, difficulty: Difficulty, aiCount: number): void {
+    const fid = profileStore.get().factionId ?? FACTIONS[0]?.id;
+    if (!fid) return;
+    this.remoteAdapter.disconnect();
+    this.attachAdapter(this.localAdapter);
+    this.localAdapter.reset();
+    this.bots.configure({ difficulty, aiCount });
+    this.bots.resetPool();
+    this.bots.setEnabled(profileStore.get().botsEnabled);
+
+    const maxClicks = getMaxClicks();
+    sessionStore.set({
+      mode: 'singleplayer', activeSlot: slot, difficulty, aiCount, pauseOpen: false,
+      armedAbility: null, streak: 0, lastSavedAt: null, clicks: maxClicks, maxClicks,
+      chatMessages: [], chatUnread: 0,
+    });
+    this.fx?.setPreview([], 0);
+    this.saveCurrentSlot();
+    this.startAutoSave();
+    this.flyToFaction(fid);
+    sound.tick();
+  }
+
+  resumeSinglePlayer(slot: SaveSlotId): boolean {
+    const loaded = loadSinglePlayerSlot(slot, this.land.cells.length);
+    if (!loaded) return false;
+    this.remoteAdapter.disconnect();
+    this.attachAdapter(this.localAdapter);
+    profileStore.set({ factionId: loaded.meta.playerCountryId });
+    this.localAdapter.loadOwners(loaded.owners, loaded.shields);
+    this.bots.configure({ difficulty: loaded.meta.difficulty, aiCount: loaded.meta.aiCount });
+    this.bots.setEnabled(profileStore.get().botsEnabled);
+
+    const maxClicks = getMaxClicks();
+    sessionStore.set({
+      mode: 'singleplayer', activeSlot: slot, difficulty: loaded.meta.difficulty,
+      aiCount: loaded.meta.aiCount, pauseOpen: false, armedAbility: null, streak: 0,
+      lastSavedAt: loaded.meta.lastPlayed, clicks: maxClicks, maxClicks,
+      chatMessages: [], chatUnread: 0,
+    });
+    this.fx?.setPreview([], 0);
+    this.startAutoSave();
+    this.flyToFaction(loaded.meta.playerCountryId);
+    sound.tick();
+    return true;
+  }
+
+  saveCurrentSlot(): boolean {
+    const s = sessionStore.get();
+    if (s.mode !== 'singleplayer' || !s.activeSlot) return false;
+    const fid = profileStore.get().factionId;
+    if (!fid) return false;
+    const playerTiles = this.localAdapter.counts().get(fid) ?? 0;
+    const total = this.land.cells.length;
+    const now = Date.now();
+    const ok = saveSinglePlayerSlot(
+      {
+        slot: s.activeSlot, playerCountryId: fid, difficulty: s.difficulty, aiCount: s.aiCount,
+        playerTiles, worldPercent: total ? (playerTiles / total) * 100 : 0,
+        totalClaimed: this.localAdapter.totalClaimed(), lastPlayed: now,
+      },
+      this.localAdapter.exportOwners(),
+      this.localAdapter.exportShields(),
+    );
+    if (ok) sessionStore.set({ lastSavedAt: now });
+    return ok;
+  }
+
+  returnToMainMenu(): void {
+    if (sessionStore.get().mode === 'singleplayer') this.saveCurrentSlot();
+    this.stopAutoSave();
+    this.bots.setEnabled(false);
+    this.remoteAdapter.disconnect();
+    this.attachAdapter(this.localAdapter);
+    this.fx?.setPreview([], 0);
+    sessionStore.set({ mode: 'menu', activeSlot: null, pauseOpen: false, armedAbility: null, streak: 0, chatOpen: false });
+    sound.tick();
+  }
+
+  private startAutoSave(): void {
+    this.stopAutoSave();
+    this.autoSaveTimer = setInterval(() => {
+      if (sessionStore.get().mode === 'singleplayer') this.saveCurrentSlot();
+    }, AUTOSAVE_INTERVAL_MS);
+  }
+
+  private stopAutoSave(): void {
+    if (this.autoSaveTimer) clearInterval(this.autoSaveTimer);
+    this.autoSaveTimer = undefined;
+  }
+
+  // Abilities & Targeting -------------------------------------------------------------
+
+  armAbility(id: AbilityId): void {
+    const s = sessionStore.get();
+    const def = ABILITY_BY_ID.get(id);
+    if (!def) return;
+    if ((economyStore.get().abilities[id] ?? 0) <= 0) {
+      this.pushToast('Out of charges', `Buy more ${def.name} in the Shop or earn from Quizzes.`);
+      return;
+    }
+    const now = Date.now();
+    if ((s.cooldowns[id] ?? 0) > now) {
+      this.pushToast(`${def.name} cooling down`, `Ready in ${Math.ceil((s.cooldowns[id] - now) / 1000)}s.`);
+      return;
+    }
+    if (!def.targeted) {
+      if (id === 'fill') {
+        if (!consumeAbility('fill')) return;
+        const max = getMaxClicks();
+        sessionStore.set({ clicks: max, maxClicks: max, fillFlashSeq: s.fillFlashSeq + 1, cooldowns: { ...s.cooldowns, fill: now + def.cooldownSec * 1000 } });
+        sound.fillChime();
+        this.pushToast('Clicks Refilled', `${max} / ${max} ready.`);
+      } else if (id === 'overcharge') {
+        if (!consumeAbility('overcharge')) return;
+        sessionStore.set({ overchargeUntil: performance.now() + OVERCHARGE_DURATION_MS, cooldowns: { ...s.cooldowns, overcharge: now + def.cooldownSec * 1000 } });
+        sound.fillChime();
+        this.pushToast('Overcharge Active', '2x click regen for 20s.');
+      }
+      return;
+    }
+    const next = s.armedAbility === id ? null : id;
+    sessionStore.set({ armedAbility: next });
+    if (!next) this.fx?.setPreview([], 0);
+    else this.updateHoverPreview(s.hoverTile);
+    sound.tick();
+  }
+
+  cancelArmedAbility(): void {
+    if (sessionStore.get().armedAbility) {
+      sessionStore.set({ armedAbility: null });
+      this.fx?.setPreview([], 0);
+      sound.tick();
+    }
+  }
+
+  updateHoverPreview(tileIndex: number): void {
+    const armed = sessionStore.get().armedAbility;
+    if (!armed || tileIndex < 0 || !this.fx) { this.fx?.setPreview([], 0); return; }
+    const fid = profileStore.get().factionId;
+    if (!fid) return;
+    if (armed === 'bomb') this.fx.setPreview(getBombTiles(this.land, this.fx.getCenters(), tileIndex), 1);
+    else if (armed === 'shield') this.fx.setPreview(getShieldPreviewTiles(this.land, tileIndex), 2);
+    else if (armed === 'spear') {
+      this.fx.setPreview(
+        getSpearTiles(this.land, this.fx.getCenters(), tileIndex, this.fx.getAimDir(), (i) => this.activeAdapter.ownerOf(i), fid),
+        3,
+      );
+    }
+  }
+
+  private fireArmedAbility(tileIndex: number, armed: AbilityId, fid: FactionId): TapResult | null {
+    const def = ABILITY_BY_ID.get(armed);
+    if (!def || !this.fx) return null;
+    const now = Date.now();
+
+    if (armed === 'bomb') {
+      const tiles = getBombTiles(this.land, this.fx.getCenters(), tileIndex);
+      if (!tiles.length || !consumeAbility('bomb')) return null;
+      let capturedCount = 0;
+      let shieldHits = 0;
+      if (this.activeAdapter === this.remoteAdapter) {
+        this.remoteAdapter.sendBomb(tileIndex, tiles, fid);
+      }
+      for (const idx of tiles) {
+        const res = this.activeAdapter.claimWithOutcome(idx, fid, { source: 'player' });
+        if (res.hitShield) {
+          shieldHits++;
+          this.fx.spawnSpark(idx);
+        } else if (res.event && res.event.previous !== fid) {
+          capturedCount++;
+          recordCaptureDrip(this.activeAdapter.landValueOfTile(idx));
+        }
+      }
+      this.recordBatchStats(capturedCount, tiles[0], fid);
+      sessionStore.set((st) => ({ armedAbility: null, cooldowns: { ...st.cooldowns, bomb: now + def.cooldownSec * 1000 } }));
+      this.fx.setPreview([], 0);
+      this.fx.spawnBombShockwave(tileIndex, factionRgb(fid));
+      sound.boom();
+      this.pushToast(
+        'Bomb Detonated',
+        shieldHits > 0 ? `${capturedCount} captured · ${shieldHits} shield layers chipped` : `${capturedCount} tiles captured in blast`,
+      );
+      return { factionId: fid, streak: sessionStore.get().streak, captured: capturedCount > 0, bombUsed: true, tiles };
+    }
+
+    if (armed === 'shield') {
+      if (this.activeAdapter.ownerOf(tileIndex) !== fid) {
+        sound.deflect();
+        this.pushToast('Shield requires your tile', 'Select a tile owned by your country.');
+        return null;
+      }
+      const curShields = this.activeAdapter.shieldOfTile(tileIndex);
+      if (curShields >= MAX_TILE_SHIELDS) {
+        sound.deflect();
+        this.pushToast('Max Shield Reached', `This tile already has ${MAX_TILE_SHIELDS}/${MAX_TILE_SHIELDS} shields.`);
+        return null;
+      }
+      if (!consumeAbility('shield')) return null;
+      if (this.activeAdapter === this.remoteAdapter) {
+        this.remoteAdapter.sendShield(tileIndex, fid);
+      }
+      this.activeAdapter.addShield(tileIndex, fid);
+      profileStore.set((p) => ({ shieldsPlaced: p.shieldsPlaced + 1 }));
+      const nextStock = economyStore.get().abilities.shield ?? 0;
+      const nextShields = this.activeAdapter.shieldOfTile(tileIndex);
+      sessionStore.set((st) => ({
+        armedAbility: nextStock > 0 ? 'shield' : null,
+        cooldowns: { ...st.cooldowns, shield: now + def.cooldownSec * 1000 },
+      }));
+      if (nextStock <= 0) this.fx.setPreview([], 0);
+      sound.shieldPulse();
+      this.pushToast(`Shield ${nextShields}/${MAX_TILE_SHIELDS}`, `${nextShields + 1} clicks required to capture`, 'shield');
+      return { factionId: fid, streak: sessionStore.get().streak, captured: false, shieldUsed: true, tiles: [tileIndex] };
+    }
+
+    if (armed === 'spear') {
+      const tiles = getSpearTiles(this.land, this.fx.getCenters(), tileIndex, this.fx.getAimDir(), (i) => this.activeAdapter.ownerOf(i), fid);
+      if (!tiles.length || !consumeAbility('spear')) return null;
+      let capturedCount = 0;
+      let shieldHits = 0;
+      if (this.activeAdapter === this.remoteAdapter) this.remoteAdapter.sendSpear(tiles, fid);
+      for (const idx of tiles) {
+        const res = this.activeAdapter.claimWithOutcome(idx, fid, { source: 'player' });
+        if (res.hitShield) { shieldHits++; this.fx.spawnSpark(idx); }
+        else if (res.event && res.event.previous !== fid) {
+          capturedCount++;
+          recordCaptureDrip(this.activeAdapter.landValueOfTile(idx));
+        }
+      }
+      this.recordBatchStats(capturedCount, tiles[0], fid);
+      sessionStore.set((st) => ({ armedAbility: null, cooldowns: { ...st.cooldowns, spear: now + def.cooldownSec * 1000 } }));
+      this.fx.setPreview([], 0);
+      sound.pop(Math.max(6, sessionStore.get().streak), true);
+      this.pushToast('Spear Strike', shieldHits > 0 ? `${capturedCount} captured · ${shieldHits} shields hit` : `${capturedCount} tiles captured`);
+      return { factionId: fid, streak: sessionStore.get().streak, captured: capturedCount > 0, spearUsed: true, tiles };
+    }
+    return null;
+  }
+
+  private recordBatchStats(capturedCount: number, seedTile: number, fid: FactionId): void {
+    if (capturedCount <= 0) return;
+    const p = profileStore.get();
+    const patch: Partial<Profile> = { totalCaptures: p.totalCaptures + capturedCount };
+    const region = this.land.regions[seedTile];
+    if (!p.regionsCaptured.includes(region)) patch.regionsCaptured = [...p.regionsCaptured, region];
+    const size = this.territorySize(seedTile, fid);
+    if (size > p.bestTerritory) patch.bestTerritory = size;
+    profileStore.set(patch);
+  }
+
+  // Gameplay Tap -----------------------------------------------------------------------
+
+  handleTap(tileIndex: number): TapResult | null {
+    const s = sessionStore.get();
+    if (s.mode === 'menu' || s.pauseOpen || s.settingsOpen || s.pickerOpen) return null;
+    const p = profileStore.get();
+    const fid = p.factionId;
+    if (!fid) { sessionStore.set({ pickerOpen: true }); return null; }
+
+    if (s.armedAbility) return this.fireArmedAbility(tileIndex, s.armedAbility, fid);
+    if (s.clicks < 1) { sound.deflect(); return null; }
+
     const now = performance.now();
-    const streak = now - this.lastTapAt < STREAK_WINDOW_MS ? sessionStore.get().streak + 1 : 1;
+    const streak = now - this.lastTapAt < STREAK_WINDOW_MS ? s.streak + 1 : 1;
     this.lastTapAt = now;
     clearTimeout(this.streakTimer);
     this.streakTimer = setTimeout(() => sessionStore.set({ streak: 0 }), STREAK_WINDOW_MS + 60);
 
-    const previous = this.adapter.ownerOf(tileIndex);
-    this.adapter.claim(tileIndex, fid, { source: 'player' });
-    const captured = previous !== fid;
+    const outcome = this.activeAdapter.claimWithOutcome(tileIndex, fid, { source: 'player' });
+    sessionStore.set({ streak, lastTapAt: now, clicks: Math.max(0, s.clicks - 1) });
 
+    if (outcome.hitShield) {
+      sound.deflect();
+      this.fx?.spawnSpark(tileIndex);
+      return { factionId: fid, streak, captured: false, hitShield: true };
+    }
+    if (!outcome.event) return null;
+
+    const captured = outcome.event.previous !== fid;
     const patch: Partial<Profile> = {};
     if (streak > p.bestStreak) patch.bestStreak = streak;
     if (captured) {
@@ -64,16 +549,13 @@ export class GameController {
       if (!p.regionsCaptured.includes(region)) patch.regionsCaptured = [...p.regionsCaptured, region];
       const size = this.territorySize(tileIndex, fid);
       if (size > p.bestTerritory) patch.bestTerritory = size;
+      recordCaptureDrip(this.activeAdapter.landValueOfTile(tileIndex));
     }
     if (Object.keys(patch).length) profileStore.set(patch);
-    sessionStore.set({ streak, lastTapAt: now });
-
     sound.pop(streak, captured);
-    this.checkQuests();
     return { factionId: fid, streak, captured };
   }
 
-  /** Size of the connected same-faction component containing `start` (BFS over h3.gridDisk). */
   territorySize(start: number, fid: FactionId): number {
     const { cells, index } = this.land;
     const seen = new Set<number>([start]);
@@ -82,7 +564,7 @@ export class GameController {
       const cur = queue.pop()!;
       for (const c of gridDisk(cells[cur], 1)) {
         const j = index.get(c);
-        if (j === undefined || seen.has(j) || this.adapter.ownerOf(j) !== fid) continue;
+        if (j === undefined || seen.has(j) || this.activeAdapter.ownerOf(j) !== fid) continue;
         seen.add(j);
         queue.push(j);
       }
@@ -90,72 +572,65 @@ export class GameController {
     return seen.size;
   }
 
-  claimQuest(id: string): void {
-    const p = profileStore.get();
-    const q = QUESTS.find((x) => x.id === id);
-    if (!q || !isQuestComplete(q, p) || p.questsClaimed.includes(id)) return;
-    const { ripple, theme, badge } = q.reward;
-    profileStore.set({
-      questsClaimed: [...p.questsClaimed, id],
-      ripples: ripple && !p.ripples.includes(ripple) ? [...p.ripples, ripple] : p.ripples,
-      themes: theme && !p.themes.includes(theme) ? [...p.themes, theme] : p.themes,
-      badges: badge && !p.badges.includes(badge) ? [...p.badges, badge] : p.badges,
-      // Equip new cosmetics immediately so the unlock is felt.
-      ripple: ripple ?? p.ripple,
-      theme: theme ?? p.theme,
-    });
-    sound.reward();
+  claimActiveMilestone(key: keyof MilestoneTiers, progress: number): void {
+    const reward = claimMilestone(key, progress);
+    if (reward > 0) {
+      sound.reward();
+      this.pushToast('Milestone Claimed', `+${reward} Tokens earned`);
+    }
   }
 
   setFaction(id: FactionId): void {
     profileStore.set({ factionId: id });
-    sessionStore.set({ pickerOpen: false, streak: 0 });
+    sessionStore.set({ pickerOpen: false, streak: 0, armedAbility: null });
+    this.fx?.setPreview([], 0);
+    if (sessionStore.get().mode !== 'menu') this.flyToFaction(id);
     sound.tick();
   }
 
-  setTheme(id: ThemeId): void {
-    if (!profileStore.get().themes.includes(id)) return;
-    profileStore.set({ theme: id });
-    sound.tick();
+  flyToFaction(id?: FactionId): void {
+    const fid = id ?? profileStore.get().factionId;
+    const f = factionById(fid);
+    if (!f) return;
+    const tiles = f.tiles ?? 100;
+    const distance = (tiles > 2500 ? 1.85 : tiles > 600 ? 1.5 : tiles > 120 ? 1.28 : 1.14) * 2.0;
+    sessionStore.set({ flyTarget: { lat: f.lat, lng: f.lng, distance, seq: flySeq++ } });
   }
 
+  setTheme(id: ThemeId): void { profileStore.set({ theme: id }); sound.tick(); }
   setRipple(id: RippleStyle): void {
     if (!profileStore.get().ripples.includes(id)) return;
-    profileStore.set({ ripple: id });
-    sound.tick();
+    profileStore.set({ ripple: id }); sound.tick();
   }
-
   toggleMute(): void {
     const muted = !profileStore.get().muted;
-    profileStore.set({ muted });
-    sound.setMuted(muted);
+    profileStore.set({ muted }); sound.setMuted(muted);
     if (!muted) sound.tick();
   }
-
   toggleBots(): void {
+    if (sessionStore.get().mode !== 'singleplayer') return;
     const botsEnabled = !profileStore.get().botsEnabled;
-    profileStore.set({ botsEnabled });
-    this.bots.setEnabled(botsEnabled);
-    sound.tick();
+    profileStore.set({ botsEnabled }); this.bots.setEnabled(botsEnabled); sound.tick();
+  }
+  toggleBorders(): void {
+    profileStore.set({ bordersVisible: !profileStore.get().bordersVisible }); sound.tick();
+  }
+
+  pushToast(title: string, body: string, kind: Toast['kind'] = 'default'): void {
+    const color = factionById(profileStore.get().factionId)?.color;
+    const t: Toast = { id: toastId++, title, body, color, kind };
+    sessionStore.set((s) => ({ toasts: [...s.toasts.slice(-2), t] }));
+    setTimeout(() => sessionStore.set((s) => ({ toasts: s.toasts.filter((x) => x.id !== t.id) })), 3400);
   }
 
   dispose(): void {
-    this.bots.setEnabled(false);
-    this.adapter.disconnect();
+    this.stopAutoSave();
+    clearInterval(this.regenTimer);
     clearTimeout(this.streakTimer);
-  }
-
-  private checkQuests(): void {
-    const p = profileStore.get();
-    const fresh = QUESTS.filter((q) => isQuestComplete(q, p) && !p.questsNotified.includes(q.id));
-    if (!fresh.length) return;
-    const color = factionById(p.factionId)?.color;
-    profileStore.set({ questsNotified: [...p.questsNotified, ...fresh.map((q) => q.id)] });
-    const toasts = fresh.map((q) => ({ id: toastId++, title: `Quest complete · ${q.title}`, body: q.reward.label, color }));
-    sessionStore.set((s) => ({ toasts: [...s.toasts, ...toasts] }));
-    toasts.forEach((t) =>
-      setTimeout(() => sessionStore.set((s) => ({ toasts: s.toasts.filter((x) => x.id !== t.id) })), 4200),
-    );
-    sound.chime();
+    this.bots.setEnabled(false);
+    this.quizzes.dispose();
+    this.remoteAdapter.disconnect();
+    this.adapterUnsubs.forEach((u) => u());
+    this.statusUnsub?.();
   }
 }

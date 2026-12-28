@@ -1,25 +1,43 @@
 /**
- * GLSL for the globe. Written against three's ShaderMaterial on WebGL2 (GLSL ES 3.00 via
- * three's compatibility defines), so texelFetch is available for per-tile state lookups.
+ * GLSL for the 2x-scale globe with:
+ * - Sleek, low-profile inlaid plates (~80% flatter than before; unclaimed tiles 100% flush)
+ * - Frame-0 instant color/flag flip + fast 120ms non-bouncy exponential ease-out micro-settle
+ * - Crisp 90ms emissive tap flash + lightweight 60ms hover lift
+ * - Hit-based Shield rim glow scaling smoothly in intensity & thickness from 1 to 8 layers
+ * - Zoom-only Province Border fade shader
  */
 
 export const MAX_WAVES = 4;
 
 export const TILE_VERT = /* glsl */ `
-uniform sampler2D uColorTex;   // rgb = faction colour, a = claimed (0/1)
-uniform sampler2D uAnimTex;    // r = claim time (s), g = pop strength
-uniform sampler2D uCenterTex;  // xyz = tile centroid
+uniform sampler2D uColorTex;    // rgb = dominant country color, a = countryId (0 = unclaimed, 1..N)
+uniform sampler2D uAnimTex;     // r = claim time (s), g = flash strength, b = shieldCount (0..8), a = previewMode (0..3)
+uniform sampler2D uCenterTex;   // xyz = unit-sphere tile centroid
+uniform sampler2D uClusterTex;  // xy = normalized offset inside cluster, zw = tile scale inside cluster
 uniform int uTexWidth;
+uniform float uGlobeRadius;
 uniform float uTime;
 uniform float uHover;
-uniform vec4 uWaves[${MAX_WAVES}]; // xyz = origin, w = start time
+uniform float uHoverSmooth;
+uniform float uZoomBlend;
+uniform float uElevationScale;
+uniform float uGapOpacity;
+uniform float uAnimEnabled;
+uniform vec4 uWaves[${MAX_WAVES}]; // xyz = unit-sphere origin, w = start time
 
 attribute float aTileIndex;
 attribute float aTop;
 attribute float aEdge;
+attribute vec2 aLocalUV;
 
 varying vec3 vColor;
 varying float vClaimed;
+varying float vFlagIdx;
+varying float vInCluster;
+varying vec2 vLocalUV;
+varying vec2 vClusterUV;
+varying vec3 vCenterDir;
+varying vec3 vUnitPos;
 varying vec3 vNormalW;
 varying vec3 vWorldPos;
 varying float vEdge;
@@ -27,6 +45,8 @@ varying float vTop;
 varying float vHover;
 varying float vFlash;
 varying float vWave;
+varying float vShields;
+varying float vPreviewMode;
 
 void main() {
   int idx = int(aTileIndex + 0.5);
@@ -34,51 +54,87 @@ void main() {
   vec4 col = texelFetch(uColorTex, tc, 0);
   vec4 anim = texelFetch(uAnimTex, tc, 0);
   vec3 center = texelFetch(uCenterTex, tc, 0).xyz;
+  vec4 cl = texelFetch(uClusterTex, tc, 0);
 
-  // Damped spring toward the claimed height + a short impulse "pop" on capture.
+  float claimed = step(0.5, col.a);
+  float inCluster = step(1e-5, cl.z) * claimed;
+
+  // Fast, crisp 120ms non-bouncy exponential ease-out micro-settle (zero overshoot wobble).
   float t = max(uTime - anim.x, 0.0);
-  float settle = 1.0 - exp(-7.0 * t) * cos(17.0 * t);
-  float pop = anim.y * sin(clamp(t * 9.0, 0.0, 3.14159)) * exp(-2.5 * t);
+  float pSettle = clamp(t / 0.12, 0.0, 1.0);
+  float settle = mix(1.0, 1.0 - pow(1.0 - pSettle, 3.0), uAnimEnabled);
 
-  float hover = 1.0 - step(0.5, abs(aTileIndex - uHover));
+  float hoverMask = 1.0 - step(0.5, abs(aTileIndex - uHover));
+  float hoverAmt = hoverMask * uHoverSmooth;
 
-  // Expanding surface wave from recent taps lifts neighbouring tiles rigidly (per-tile centroid).
+  // Wave displacement reserved strictly for Bomb shockwaves (triggered via uWaves).
   float wave = 0.0;
-  for (int i = 0; i < ${MAX_WAVES}; i++) {
-    vec4 w = uWaves[i];
-    float dt = uTime - w.w;
-    if (dt > 0.0 && dt < 1.3) {
-      float d = length(center - w.xyz);
-      float front = dt * 0.12;
-      float band = exp(-pow((d - front) / 0.016, 2.0));
-      wave += band * (1.0 - dt / 1.3);
+  if (uAnimEnabled > 0.5) {
+    for (int i = 0; i < ${MAX_WAVES}; i++) {
+      vec4 w = uWaves[i];
+      float dt = uTime - w.w;
+      if (dt > 0.0 && dt < 0.9) {
+        float d = length(center - w.xyz);
+        float front = dt * 0.085;
+        float band = exp(-pow((d - front) / 0.0085, 2.0));
+        wave += band * (1.0 - dt / 0.9);
+      }
     }
   }
 
-  float h = 0.004 + col.a * 0.009 * settle + pop * 0.014 + hover * 0.003 + wave * 0.006;
-  float r = mix(${(0.996).toFixed(3)}, 1.0 + h, aTop);
-  vec4 world = modelMatrix * vec4(position * r, 1.0);
+  // Smoothly expand inset edges when gaps fade down or same-country clusters unify on zoom-out.
+  float isRimOrWall = max(step(0.5, aEdge), step(aEdge, -0.5));
+  float effectiveGap = uGapOpacity * (1.0 - uZoomBlend * inCluster * 0.96);
+  float expand = (1.0 - effectiveGap) * isRimOrWall;
+  vec3 dir = normalize(position + (position - center) * (0.0869565 * expand));
+
+  // Sleek low-profile plates (~80% reduction): unclaimed completely flush, claimed razor-thin inlaid step.
+  float baseH = mix(0.0004, 0.0004 + 0.0018 * settle * uElevationScale, claimed);
+  float h = baseH + hoverAmt * 0.00035 + wave * 0.0014;
+  float r = mix(0.9992, 1.0 + h, aTop);
+  vec4 world = modelMatrix * vec4(dir * (r * uGlobeRadius), 1.0);
 
   vWorldPos = world.xyz;
   vNormalW = normalize(mat3(modelMatrix) * normal);
   vColor = col.rgb;
-  vClaimed = col.a;
+  vClaimed = claimed;
+  vFlagIdx = col.a - 1.0;
+  vInCluster = inCluster;
+  vLocalUV = aLocalUV;
+  vClusterUV = cl.xy + (aLocalUV - 0.5) * cl.zw;
+  vCenterDir = center;
+  vUnitPos = dir;
   vEdge = aEdge;
   vTop = aTop;
-  vHover = hover;
-  vFlash = exp(-9.0 * t) * (0.2 + 0.8 * anim.y);
+  vHover = hoverAmt;
+  // Crisp, fast ~90ms white emissive flash confirming tap cleanly.
+  vFlash = exp(-t / 0.042) * anim.y * uAnimEnabled;
   vWave = min(wave, 1.0);
+  vShields = anim.z;
+  vPreviewMode = anim.w;
   gl_Position = projectionMatrix * viewMatrix * world;
 }
 `;
 
 export const TILE_FRAG = /* glsl */ `
+uniform sampler2D uFlagAtlas;
+uniform sampler2D uEarthTex;
+uniform vec2 uAtlasSize;
+uniform vec2 uAtlasCell;
+uniform float uAtlasCols;
+uniform float uZoomBlend;
+uniform float uTime;
 uniform vec3 uLightDir;
 uniform vec3 uAtmo;
-uniform vec3 uLand;
 
 varying vec3 vColor;
 varying float vClaimed;
+varying float vFlagIdx;
+varying float vInCluster;
+varying vec2 vLocalUV;
+varying vec2 vClusterUV;
+varying vec3 vCenterDir;
+varying vec3 vUnitPos;
 varying vec3 vNormalW;
 varying vec3 vWorldPos;
 varying float vEdge;
@@ -86,6 +142,24 @@ varying float vTop;
 varying float vHover;
 varying float vFlash;
 varying float vWave;
+varying float vShields;
+varying float vPreviewMode;
+
+vec2 sphereToEquirectUV(vec3 d) {
+  float lat = asin(clamp(d.y, -1.0, 1.0));
+  float lng = atan(-d.z, d.x);
+  return vec2(fract(lng / 6.28318530718 + 0.5), lat / 3.14159265359 + 0.5);
+}
+
+vec3 sampleFlag(float idx, vec2 uv) {
+  float fi = floor(idx + 0.5);
+  float col = mod(fi, uAtlasCols);
+  float row = floor(fi / uAtlasCols);
+  vec2 c = clamp(uv, vec2(0.0), vec2(1.0));
+  float px = col * uAtlasCell.x + mix(2.0, uAtlasCell.x - 2.0, c.x);
+  float py = row * uAtlasCell.y + mix(uAtlasCell.y - 2.0, 2.0, c.y);
+  return texture2D(uFlagAtlas, vec2(px / uAtlasSize.x, 1.0 - py / uAtlasSize.y)).rgb;
+}
 
 void main() {
   vec3 N = normalize(vNormalW);
@@ -93,33 +167,91 @@ void main() {
   float wall = 1.0 - step(-0.5, vEdge);
   float edge = clamp(vEdge, 0.0, 1.0);
 
+  vec3 base;
+  float blend = uZoomBlend * vInCluster;
+
+  if (vClaimed > 0.5) {
+    if (wall > 0.5) {
+      base = vColor;
+    } else if (blend <= 0.001) {
+      base = sampleFlag(vFlagIdx, vLocalUV);
+    } else if (blend >= 0.999) {
+      base = sampleFlag(vFlagIdx, vClusterUV);
+    } else {
+      vec3 perTile = sampleFlag(vFlagIdx, vLocalUV);
+      vec3 unified = sampleFlag(vFlagIdx, vClusterUV);
+      base = mix(perTile, unified, blend);
+    }
+  } else {
+    // Realistic color-only land biome/desert/mountain/polar color.
+    vec3 ec = texture2D(uEarthTex, sphereToEquirectUV(normalize(vCenterDir))).rgb;
+    vec3 ep = texture2D(uEarthTex, sphereToEquirectUV(normalize(vUnitPos))).rgb;
+    base = mix(ec, ep, 0.35);
+    float waterLike = smoothstep(0.04, 0.16, base.b - max(base.r, base.g) * 0.92);
+    base = mix(base, vec3(0.32, 0.39, 0.25), waterLike * 0.8);
+    base = pow(clamp(base, 0.0, 1.0), vec3(0.92)) * 1.08;
+    // Ultra-subtle hex rim for crisp grid clarity without clutter.
+    base *= mix(1.0, 0.88, smoothstep(0.84, 0.99, edge) * (1.0 - wall));
+  }
+
   float diff = max(dot(N, uLightDir), 0.0);
-  vec3 base = mix(uLand, vColor, vClaimed);
-  vec3 c = base * (0.34 + 0.76 * diff);
+  vec3 c = base * (0.54 + 0.56 * diff);
+  c += base * vClaimed * 0.16;
 
-  // Claimed tiles carry a little self-illumination so colours stay saturated on the night side.
-  c += vColor * vClaimed * 0.2;
+  // Soft crisp micro-bevel on claimed plates (fades cleanly when unified).
+  float bevel = smoothstep(0.85, 0.99, edge) * (1.0 - wall);
+  c += bevel * mix(vec3(0.0), (vColor * 0.16 + 0.025) * (1.0 - 0.85 * blend), vClaimed);
 
-  // Crisp bevel highlight around each top face.
-  float bevel = smoothstep(0.80, 0.985, edge) * (1.0 - wall);
-  c += bevel * mix(vec3(0.05), vColor * 0.3 + 0.04, vClaimed);
-  // Very soft centre dome for unclaimed matte tiles.
-  c *= mix(1.0, 1.0 + 0.06 * (1.0 - edge), (1.0 - wall) * (1.0 - vClaimed));
-
-  // Walls: darker with ambient occlusion toward the floor.
-  c *= mix(1.0, 0.28 + 0.5 * vTop, wall);
+  // Thin side-edges read as subtle darkened micro-bevels rather than tall blocks.
+  c *= mix(1.0, 0.38 + 0.32 * vTop, wall);
 
   vec3 H = normalize(uLightDir + V);
-  c += pow(max(dot(N, H), 0.0), 42.0) * mix(0.05, 0.3, vClaimed) * (1.0 - wall);
+  c += pow(max(dot(N, H), 0.0), 52.0) * mix(0.015, 0.12, vClaimed) * (1.0 - wall);
 
-  c += vHover * mix(vec3(0.13), vColor * 0.45 + 0.07, vClaimed);
-  c += vWave * mix(uAtmo * 0.3, vColor * 0.45, vClaimed);
-  c += vFlash * vec3(1.0, 0.97, 0.92) * 0.9;
+  // Hit-based Shield rim glow (0..8 layers): scales smoothly in thickness & intensity.
+  if (vClaimed > 0.5 && vShields > 0.5 && wall < 0.5) {
+    float lvl = clamp(vShields / 8.0, 0.0, 1.0);
+    float innerEdge = mix(0.86, 0.56, lvl);
+    float rim = smoothstep(innerEdge, 0.985, edge);
+    float pulse = 0.78 + 0.22 * sin(uTime * 3.0 + vUnitPos.y * 12.0);
+    float intensity = mix(0.38, 1.05, lvl) * pulse;
+    c += vec3(0.24, 0.82, 1.0) * (rim * intensity + 0.05 * lvl);
+  }
 
-  float fres = pow(1.0 - max(dot(N, V), 0.0), 3.0);
-  c += uAtmo * fres * 0.16;
+  // Ability targeting preview tint (1 = Bomb, 2 = Shield, 3 = Spear).
+  if (vPreviewMode > 0.5 && wall < 0.5) {
+    float p = 0.65 + 0.35 * sin(uTime * 7.0);
+    vec3 tint = vPreviewMode < 1.5
+      ? vec3(1.0, 0.32, 0.16)
+      : (vPreviewMode < 2.5 ? vec3(0.22, 0.86, 1.0) : vec3(0.95, 0.72, 0.18));
+    c = mix(c, tint, 0.42 * p) + tint * smoothstep(0.75, 0.99, edge) * 0.4;
+  }
+
+  // Clean lightweight hover lift + crisp subtle border highlight.
+  c += vHover * mix(vec3(0.11), vec3(0.12) + vColor * 0.14, vClaimed);
+  c += vHover * smoothstep(0.8, 0.98, edge) * (1.0 - wall) * 0.18;
+
+  c += vWave * mix(uAtmo * 0.25, vColor * 0.35, vClaimed);
+  c += vFlash * vec3(1.0, 0.98, 0.94) * 0.42;
+
+  float fres = pow(1.0 - max(dot(N, V), 0.0), 3.2);
+  c += uAtmo * fres * 0.09;
 
   gl_FragColor = vec4(c, 1.0);
+}
+`;
+
+export const BORDER_VERT = /* glsl */ `
+void main() {
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+export const BORDER_FRAG = /* glsl */ `
+uniform vec3 uColor;
+uniform float uOpacity;
+void main() {
+  gl_FragColor = vec4(uColor, uOpacity);
 }
 `;
 
@@ -135,6 +267,7 @@ void main() {
 `;
 
 export const OCEAN_FRAG = /* glsl */ `
+uniform sampler2D uEarthTex;
 uniform vec3 uDeep;
 uniform vec3 uShallow;
 uniform vec3 uGrid;
@@ -144,19 +277,10 @@ uniform float uTime;
 varying vec3 vN;
 varying vec3 vW;
 
-float hash(vec3 p) {
-  p = fract(p * 0.3183099 + 0.1);
-  p *= 17.0;
-  return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
-}
-float vnoise(vec3 x) {
-  vec3 i = floor(x);
-  vec3 f = fract(x);
-  f = f * f * (3.0 - 2.0 * f);
-  return mix(
-    mix(mix(hash(i), hash(i + vec3(1, 0, 0)), f.x), mix(hash(i + vec3(0, 1, 0)), hash(i + vec3(1, 1, 0)), f.x), f.y),
-    mix(mix(hash(i + vec3(0, 0, 1)), hash(i + vec3(1, 0, 1)), f.x), mix(hash(i + vec3(0, 1, 1)), hash(i + vec3(1, 1, 1)), f.x), f.y),
-    f.z);
+vec2 sphereToEquirectUV(vec3 d) {
+  float lat = asin(clamp(d.y, -1.0, 1.0));
+  float lng = atan(-d.z, d.x);
+  return vec2(fract(lng / 6.28318530718 + 0.5), lat / 3.14159265359 + 0.5);
 }
 
 void main() {
@@ -164,29 +288,40 @@ void main() {
   vec3 V = normalize(cameraPosition - vW);
   float ndv = max(dot(N, V), 0.0);
 
-  // Procedural depth: layered value noise, very slowly drifting.
-  vec3 q = N * 3.5 + vec3(uTime * 0.004, 0.0, uTime * 0.003);
-  float n = vnoise(q) * 0.55 + vnoise(q * 2.3) * 0.3 + vnoise(q * 6.1) * 0.15;
-  vec3 col = mix(uDeep, uShallow, smoothstep(0.3, 0.8, n) * 0.55 + (1.0 - ndv) * 0.25);
+  vec3 tex = texture2D(uEarthTex, sphereToEquirectUV(N)).rgb;
+  float lum = dot(tex, vec3(0.25, 0.55, 0.2));
+  float shallowFactor = smoothstep(0.06, 0.36, lum);
+  vec3 trench = vec3(0.015, 0.06, 0.17);
+  vec3 midOcean = vec3(0.04, 0.22, 0.44);
+  vec3 shelf = vec3(0.11, 0.54, 0.68);
+  vec3 bathy = mix(mix(trench, midOcean, smoothstep(0.0, 0.55, shallowFactor)), shelf, smoothstep(0.55, 1.0, shallowFactor));
+
+  vec3 col = mix(tex * 1.15, bathy, 0.42);
+  col = mix(col, mix(uDeep, uShallow, shallowFactor), 0.12);
 
   float diff = max(dot(N, uLightDir), 0.0);
-  col *= 0.5 + 0.65 * diff;
+  col *= 0.52 + 0.58 * diff;
 
-  // Faint lat/lng graticule every 15 degrees (anti-aliased with screen-space derivatives).
   float lat = degrees(asin(clamp(N.y, -1.0, 1.0)));
-  float lng = degrees(atan(-N.z, N.x));
-  vec2 g = vec2(lat, lng) / 15.0;
-  vec2 fw = min(fwidth(g), vec2(0.25));
-  vec2 gd = abs(fract(g - 0.5) - 0.5) / max(fw, vec2(1e-4));
-  float line = 1.0 - min(min(gd.x, gd.y), 1.0);
-  line *= smoothstep(0.985, 0.9, abs(N.y));
-  col += uGrid * line * 0.075 * (0.35 + 0.65 * ndv);
+  float phi = atan(-N.z, N.x);
+  float gLat = lat / 15.0;
+  float fwLat = max(min(fwidth(gLat), 0.2), 1e-4);
+  float lineLat = (1.0 - min(abs(fract(gLat - 0.5) - 0.5) / fwLat, 1.0)) * smoothstep(0.92, 0.78, abs(N.y));
+
+  float gLng = phi / (3.14159265 / 12.0);
+  vec2 cs = vec2(cos(phi), sin(phi));
+  float dPhi = length(fwidth(cs));
+  float fwLng = max(min(dPhi * (12.0 / 3.14159265), 0.25), 1e-4);
+  float lineLng = (1.0 - min(abs(fract(gLng - 0.5) - 0.5) / fwLng, 1.0)) * smoothstep(0.82, 0.58, abs(N.y));
+
+  float line = max(lineLat, lineLng);
+  col += uGrid * line * 0.042 * (0.35 + 0.65 * ndv);
 
   vec3 H = normalize(uLightDir + V);
-  col += pow(max(dot(N, H), 0.0), 80.0) * 0.16 * mix(vec3(1.0), uAtmo, 0.4);
+  col += pow(max(dot(N, H), 0.0), 72.0) * 0.2 * mix(vec3(1.0), uAtmo, 0.25);
 
-  float fres = pow(1.0 - ndv, 2.6);
-  col = mix(col, uAtmo * 0.85, fres * 0.6);
+  float fres = pow(1.0 - ndv, 2.8);
+  col = mix(col, uAtmo * 0.9, fres * 0.45);
 
   gl_FragColor = vec4(col, 1.0);
 }
@@ -201,9 +336,9 @@ void main() {
 }
 `;
 
-/** Back-face shell; glow depends on the view ray's closest approach to the globe centre. */
 export const ATMO_FRAG = /* glsl */ `
 uniform vec3 uAtmo;
+uniform float uGlobeRadius;
 uniform float uThickness;
 varying vec3 vW;
 void main() {
@@ -211,9 +346,9 @@ void main() {
   vec3 oc = -cameraPosition;
   float tca = dot(oc, rd);
   float d = sqrt(max(dot(oc, oc) - tca * tca, 0.0));
-  float t = clamp((d - 1.0) / uThickness, 0.0, 1.0);
+  float t = clamp((d - uGlobeRadius) / uThickness, 0.0, 1.0);
   float glow = pow(1.0 - t, 3.4);
-  gl_FragColor = vec4(uAtmo * glow * 0.95, glow);
+  gl_FragColor = vec4(uAtmo * glow * 0.9, glow);
 }
 `;
 
@@ -238,22 +373,27 @@ void main() {
   vec2 p = (vUv - 0.5) * 2.0;
   float pr = clamp(uProgress, 0.0, 1.0);
   float e = 1.0 - pow(1.0 - pr, 3.0);
-  float fade = pow(1.0 - pr, 1.5);
+  float fade = pow(1.0 - pr, 1.8);
   float d = length(p);
   float a;
   if (uStyle == 0) {
-    a = band(d, e * 0.9, 0.03 + 0.06 * (1.0 - pr));
+    // Minimal hairline surface pulse.
+    a = band(d, e * 0.88, 0.022 + 0.02 * (1.0 - pr)) * 0.55;
   } else if (uStyle == 1) {
     float e2 = 1.0 - pow(1.0 - clamp(pr * 1.25 - 0.18, 0.0, 1.0), 3.0);
-    a = band(d, e * 0.92, 0.04) + 0.8 * band(d, e2 * 0.7, 0.035) * step(0.15, pr);
+    a = (band(d, e * 0.9, 0.025) + 0.65 * band(d, e2 * 0.68, 0.02) * step(0.15, pr)) * 0.6;
   } else if (uStyle == 2) {
     float h = hexLen(p);
-    a = band(h, e * 0.82, 0.045) + 0.4 * band(h, e * 0.55, 0.02);
+    a = (band(h, e * 0.82, 0.03) + 0.35 * band(h, e * 0.55, 0.018)) * 0.65;
+  } else if (uStyle == 4) {
+    // Crisp metallic shield-hit spark ring.
+    a = band(d, e * 0.92, 0.045) * 0.95;
   } else {
-    a = band(d, e * 0.94, 0.07) + (1.0 - smoothstep(0.0, e * 0.94, d)) * 0.4 * (1.0 - pr);
+    // Bomb shockwave.
+    a = band(d, e * 0.94, 0.08) + (1.0 - smoothstep(0.0, e * 0.94, d)) * 0.4 * (1.0 - pr);
   }
   a *= fade * (1.0 - smoothstep(0.9, 1.0, d));
-  vec3 c = mix(uColor, vec3(1.0), 0.15 + 0.5 * (1.0 - pr));
+  vec3 c = mix(uColor, vec3(1.0), 0.18 + 0.4 * (1.0 - pr));
   gl_FragColor = vec4(c, a);
 }
 `;

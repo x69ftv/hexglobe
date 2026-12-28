@@ -1,37 +1,118 @@
-import type { SVGProps } from 'react';
+import {
+  ArrowLeft,
+  ArrowUpCircle,
+  ArrowUpRight,
+  Award,
+  Bot,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  Coins,
+  Compass,
+  Crosshair,
+  Crown,
+  Droplets,
+  Flag,
+  Flame,
+  Gauge,
+  Gem,
+  Gift,
+  Globe2,
+  HelpCircle,
+  Lock,
+  Map,
+  Maximize2,
+  Menu,
+  MessageSquare,
+  MousePointerClick,
+  Play,
+  Save,
+  Search,
+  Send,
+  Shield,
+  ShieldCheck,
+  ShieldPlus,
+  ShoppingBag,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+  TrendingUp,
+  Trophy,
+  Users,
+  Volume2,
+  VolumeX,
+  X,
+  Zap,
+  type LucideIcon,
+  type LucideProps,
+} from 'lucide-react';
 
-type P = SVGProps<SVGSVGElement>;
-const base = { width: 18, height: 18, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round' } as const;
+const DEFAULT_STROKE = 1.9;
 
-export const IconQuests = (p: P) => (
-  <svg {...base} {...p}><path d="M12 3l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.4 6.8 19.1l1-5.8L3.5 9.2l5.9-.9z" /></svg>
-);
-export const IconPalette = (p: P) => (
-  <svg {...base} {...p}><circle cx="12" cy="12" r="8.5" /><path d="M12 3.5a8.5 8.5 0 0 0 0 17" fill="currentColor" fillOpacity="0.25" /><path d="M3.5 12h17" /></svg>
-);
-export const IconSound = (p: P) => (
-  <svg {...base} {...p}><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" /><path d="M15.5 9a4 4 0 0 1 0 6" /><path d="M18 6.5a7.5 7.5 0 0 1 0 11" /></svg>
-);
-export const IconMute = (p: P) => (
-  <svg {...base} {...p}><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" /><path d="M16 9.5l5 5M21 9.5l-5 5" /></svg>
-);
-export const IconBots = (p: P) => (
-  <svg {...base} {...p}><rect x="5" y="8" width="14" height="11" rx="3" /><path d="M12 4.5V8" /><circle cx="12" cy="4" r="1" /><circle cx="9.5" cy="13" r="1" fill="currentColor" /><circle cx="14.5" cy="13" r="1" fill="currentColor" /></svg>
-);
-export const IconChevron = (p: P) => (
-  <svg {...base} width={14} height={14} {...p}><path d="M6 9l6 6 6-6" /></svg>
-);
-export const IconLock = (p: P) => (
-  <svg {...base} width={12} height={12} {...p}><rect x="5" y="11" width="14" height="9" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></svg>
-);
-export const IconCheck = (p: P) => (
-  <svg {...base} width={13} height={13} strokeWidth={2.4} {...p}><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
-);
-export const IconClose = (p: P) => (
-  <svg {...base} width={14} height={14} {...p}><path d="M6 6l12 12M18 6L6 18" /></svg>
-);
+/** Standardized icon wrapper ensuring crisp stroke weight and smooth hover feedback. */
+export function GameIcon({ icon: Icon, size = 16, strokeWidth = DEFAULT_STROKE, className = '', ...rest }: LucideProps & { icon: LucideIcon }) {
+  return <Icon size={size} strokeWidth={strokeWidth} className={`shrink-0 ${className}`} {...rest} />;
+}
+
+const wrap = (Icon: LucideIcon, defaultSize = 17) =>
+  function WrappedIcon({ size = defaultSize, strokeWidth = DEFAULT_STROKE, className = '', ...rest }: LucideProps) {
+    return <Icon size={size} strokeWidth={strokeWidth} className={`shrink-0 ${className}`} {...rest} />;
+  };
+
+// Abilities Dock
+export const IconBomb = wrap(Flame, 17);
+export const IconFill = wrap(Droplets, 17);
+export const IconShield = wrap(Shield, 15);
+export const IconShieldPlus = wrap(ShieldPlus, 17);
+export const IconShieldCheck = wrap(ShieldCheck, 15);
+export const IconSpear = wrap(ArrowUpRight, 17);
+export const IconOvercharge = wrap(Zap, 17);
+
+// Navigation & Controls
+export const IconMenu = wrap(Menu, 16);
+export const IconSettings = wrap(SlidersHorizontal, 17);
+export const IconShop = wrap(ShoppingBag, 17);
+export const IconBorders = wrap(Map, 17);
+export const IconSound = wrap(Volume2, 17);
+export const IconMute = wrap(VolumeX, 17);
+export const IconBots = wrap(Bot, 17);
+export const IconGlobe = wrap(Globe2, 18);
+export const IconPlay = wrap(Play, 15);
+export const IconSave = wrap(Save, 15);
+export const IconTrash = wrap(Trash2, 14);
+export const IconLocate = wrap(Crosshair, 15);
+export const IconSearch = wrap(Search, 14);
+export const IconClose = wrap(X, 14);
+export const IconChevron = wrap(ChevronDown, 14);
+export const IconArrowLeft = wrap(ArrowLeft, 15);
+export const IconExpand = wrap(Maximize2, 13);
+export const IconCheck = wrap(Check, 13);
+export const IconCheckCircle = wrap(CheckCircle2, 14);
+export const IconLock = wrap(Lock, 12);
+export const IconUsers = wrap(Users, 13);
+
+// Progression, Stats, Chat & Quizzes
+export const IconChat = wrap(MessageSquare, 17);
+export const IconSend = wrap(Send, 14);
+export const IconCoin = wrap(Coins, 13);
+export const IconGift = wrap(Gift, 14);
+export const IconAward = wrap(Award, 15);
+export const IconCrown = wrap(Crown, 14);
+export const IconFlag = wrap(Flag, 14);
+export const IconSparkles = wrap(Sparkles, 14);
+export const IconCompass = wrap(Compass, 14);
+export const IconTrophy = wrap(Trophy, 15);
+export const IconQuiz = wrap(HelpCircle, 15);
+export const IconClicks = wrap(MousePointerClick, 13);
+export const IconRegen = wrap(TrendingUp, 12);
+export const IconGem = wrap(Gem, 12);
+export const IconUpgradeTank = wrap(ArrowUpCircle, 15);
+export const IconUpgradeRegen = wrap(Gauge, 15);
+export const IconQuests = wrap(Compass, 17);
+export const IconPalette = wrap(Sparkles, 17);
+
 export const Hex = ({ color, size = 12, className = '' }: { color: string; size?: number; className?: string }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" className={className} aria-hidden>
+  <svg width={size} height={size} viewBox="0 0 24 24" className={`shrink-0 ${className}`} aria-hidden>
     <path d="M12 1.5l9.1 5.25v10.5L12 22.5l-9.1-5.25V6.75z" fill={color} />
   </svg>
 );

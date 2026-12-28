@@ -1,3 +1,8 @@
 node_modules
 dist
+.env
 *.log
+server/world-snapshot.bin
+server/world-snapshot.bin.tmp
+server/shields-snapshot.bin
+server/shields-snapshot.bin.tmp

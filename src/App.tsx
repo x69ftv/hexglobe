@@ -1,11 +1,10 @@
 import { useEffect, useState } from 'react';
 import { sound } from './audio/soundEngine';
-import { BotSimulator } from './game/BotSimulator';
 import { themeById } from './game/cosmetics';
 import { GameController } from './game/GameController';
-import { LocalGameStateAdapter } from './game/GameStateAdapter';
 import { loadLand } from './game/land';
 import { profileStore } from './game/profile';
+import { settingsStore } from './game/settings';
 import { GlobeView } from './hud/GlobeView';
 import { Hud } from './hud/Hud';
 
@@ -19,9 +18,7 @@ export default function App() {
     loadLand()
       .then((land) => {
         if (cancelled) return;
-        const adapter = new LocalGameStateAdapter(land);
-        const bots = new BotSimulator(adapter, () => profileStore.get().factionId);
-        created = new GameController(adapter, bots);
+        created = new GameController(land);
         setGame(created);
       })
       .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)));
@@ -40,6 +37,18 @@ export default function App() {
     };
     apply();
     return profileStore.subscribe(apply);
+  }, []);
+
+  // Settings -> HUD CSS vars & audio volume.
+  useEffect(() => {
+    const apply = () => {
+      const s = settingsStore.get();
+      document.documentElement.style.setProperty('--hud-scale', String(s.hudScale));
+      document.documentElement.style.setProperty('--hud-alpha', String(s.hudOpacity));
+      sound.setVolume(s.masterVolume);
+    };
+    apply();
+    return settingsStore.subscribe(apply);
   }, []);
 
   // Unlock Web Audio on the first gesture anywhere.
@@ -64,7 +73,7 @@ export default function App() {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-4 text-white/50">
         <div className="h-8 w-8 animate-spin rounded-full border-2 border-white/10 border-t-white/60" />
-        <div className="text-xs tracking-[0.2em] uppercase">Charting territories</div>
+        <div className="text-xs tracking-[0.2em] uppercase">Loading world & flag atlas</div>
       </div>
     );
   }

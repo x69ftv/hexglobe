@@ -1,3 +1,5 @@
+import { settingsStore } from '../game/settings';
+
 /**
  * Procedural Web Audio synthesis. No audio files: every sound is built from oscillators,
  * filtered noise and envelopes. The context is created lazily on the first user gesture.
@@ -9,6 +11,7 @@ class SoundEngine {
   private reverbSend!: GainNode;
   private noise!: AudioBuffer;
   private muted = false;
+  private volume = 0.85;
 
   /** Call from a user gesture (pointerdown) to satisfy autoplay policies. */
   unlock(): void {
@@ -18,11 +21,23 @@ class SoundEngine {
 
   setMuted(m: boolean): void {
     this.muted = m;
-    if (this.ctx) this.master.gain.setTargetAtTime(m ? 0 : 0.9, this.ctx.currentTime, 0.02);
+    this.applyGain();
+  }
+
+  setVolume(v: number): void {
+    this.volume = Math.max(0, Math.min(1, v));
+    this.applyGain();
+  }
+
+  private applyGain(): void {
+    if (this.ctx) {
+      this.master.gain.setTargetAtTime(this.muted ? 0 : this.volume, this.ctx.currentTime, 0.02);
+    }
   }
 
   /** Soft percussive pop. Pitch climbs a half-semitone per streak step (capped at an octave). */
   pop(streak: number, captured: boolean): void {
+    if (!settingsStore.get().tapSfx) return;
     const ctx = this.ready();
     if (!ctx) return;
     const t = ctx.currentTime;
@@ -70,6 +85,7 @@ class SoundEngine {
 
   /** Warm harmonic chime for quest completion: staggered major-seventh arpeggio. */
   chime(): void {
+    if (!settingsStore.get().questChime) return;
     const ctx = this.ready();
     if (!ctx) return;
     const t = ctx.currentTime + 0.02;
@@ -78,6 +94,7 @@ class SoundEngine {
 
   /** Brighter sparkle for claiming a reward. */
   reward(): void {
+    if (!settingsStore.get().questChime) return;
     const ctx = this.ready();
     if (!ctx) return;
     const t = ctx.currentTime + 0.01;
@@ -98,6 +115,69 @@ class SoundEngine {
     o.connect(g).connect(this.bus);
     o.start(t);
     o.stop(t + 0.07);
+  }
+
+  /** Low muffled sub-bass thump + noise burst for Bomb detonation. */
+  boom(): void {
+    if (!settingsStore.get().tapSfx) return;
+    const ctx = this.ready();
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(135, t);
+    osc.frequency.exponentialRampToValueAtTime(34, t + 0.36);
+    const g = ctx.createGain();
+    env(g.gain, t, 0.004, 0.65, 0.42);
+    osc.connect(g).connect(this.bus);
+    osc.start(t);
+    osc.stop(t + 0.46);
+
+    const src = ctx.createBufferSource();
+    src.buffer = this.noise;
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(900, t);
+    lp.frequency.exponentialRampToValueAtTime(140, t + 0.35);
+    const g2 = ctx.createGain();
+    env(g2.gain, t, 0.005, 0.35, 0.38);
+    src.connect(lp).connect(g2).connect(this.bus);
+    src.start(t, 0, 0.42);
+  }
+
+  /** Quick upward chime when activating Fill or Overcharge. */
+  fillChime(): void {
+    if (!settingsStore.get().tapSfx) return;
+    const ctx = this.ready();
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => this.bell(f, t + i * 0.045, 0.13, 0.55));
+  }
+
+  /** Crystalline shimmer when deploying a Tile Shield. */
+  shieldPulse(): void {
+    if (!settingsStore.get().tapSfx) return;
+    const ctx = this.ready();
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    [880, 1318.5, 1760].forEach((f, i) => this.bell(f, t + i * 0.03, 0.09, 0.8));
+  }
+
+  /** Short metallic ping when a click or Bomb is deflected by an enemy Shield. */
+  deflect(): void {
+    if (!settingsStore.get().tapSfx) return;
+    const ctx = this.ready();
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    const o = ctx.createOscillator();
+    o.type = 'triangle';
+    o.frequency.setValueAtTime(1480, t);
+    o.frequency.exponentialRampToValueAtTime(920, t + 0.09);
+    const g = ctx.createGain();
+    env(g.gain, t, 0.002, 0.18, 0.12);
+    o.connect(g).connect(this.bus);
+    o.start(t);
+    o.stop(t + 0.14);
   }
 
   private bell(freq: number, t: number, peak: number, decay: number): void {
@@ -148,7 +228,7 @@ class SoundEngine {
     this.ctx = ctx;
 
     this.master = ctx.createGain();
-    this.master.gain.value = this.muted ? 0 : 0.9;
+    this.master.gain.value = this.muted ? 0 : this.volume;
     const comp = ctx.createDynamicsCompressor();
     comp.threshold.value = -16;
     comp.ratio.value = 4;

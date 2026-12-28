@@ -1,39 +1,132 @@
 import { gridDisk } from 'h3-js';
 import { FACTIONS } from './factions';
 import type { GameStateAdapter } from './GameStateAdapter';
+import type { Difficulty } from './saveManager';
 import type { FactionId } from './types';
 
 const FRONTIER_CAP = 500;
-const COLONY_CHANCE = 0.012;
+const HOME_SAMPLE_CAP = 40;
+const COLONY_CHANCE = 0.006;
+
+const DIFFICULTY_CFG: Record<Difficulty, { intervalMs: number; minSteps: number; extraChance: number; contestPlayer: number }> = {
+  chill: { intervalMs: 240, minSteps: 1, extraChance: 0.15, contestPlayer: 0.05 },
+  normal: { intervalMs: 110, minSteps: 1, extraChance: 0.65, contestPlayer: 0.12 },
+  aggressive: { intervalMs: 55, minSteps: 2, extraChance: 0.9, contestPlayer: 0.28 },
+};
 
 /**
- * Lightweight local "other players" simulation. Each bot faction grows from a frontier
- * sample of its own tiles, preferring unclaimed neighbours and occasionally contesting
- * borders, so the map organically fills with blobs that push against each other.
+ * Single-player AI simulator. Selects `aiCount` distinct nations stratified across
+ * continents. Respects hit-based shields (chips 1 layer per attack click).
  */
 export class BotSimulator {
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly frontiers = new Map<FactionId, number[]>();
+  private readonly homeTiles = new Map<FactionId, number[]>();
+  private activePool: FactionId[] = [];
+  private difficulty: Difficulty = 'normal';
+  private aiCount = 24;
 
   constructor(
     private readonly adapter: GameStateAdapter,
     private readonly playerFaction: () => FactionId | null,
-    private readonly intervalMs = 110,
-  ) {}
+  ) {
+    this.buildHomeSamples();
+    this.selectRivals();
+  }
 
   get enabled(): boolean {
     return this.timer !== null;
+  }
+
+  configure(opts: { difficulty: Difficulty; aiCount: number }): void {
+    this.difficulty = opts.difficulty;
+    this.aiCount = Math.max(4, Math.min(80, opts.aiCount));
+    this.selectRivals();
+    if (this.enabled) {
+      this.stopTimer();
+      this.startTimer();
+    }
   }
 
   setEnabled(on: boolean): void {
     if (on === this.enabled) return;
     if (on) {
       this.rebuild();
-      this.timer = setInterval(() => this.tick(), this.intervalMs);
+      if (this.activePool.length === 0) this.selectRivals();
+      this.startTimer();
     } else {
-      clearInterval(this.timer!);
-      this.timer = null;
+      this.stopTimer();
     }
+  }
+
+  resetPool(): void {
+    this.frontiers.clear();
+    this.selectRivals();
+  }
+
+  private startTimer(): void {
+    const cfg = DIFFICULTY_CFG[this.difficulty];
+    this.timer = setInterval(() => this.tick(), cfg.intervalMs);
+  }
+
+  private stopTimer(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  private buildHomeSamples(): void {
+    const { countries, countryIndices } = this.adapter.land;
+    const seen = new Int32Array(countries.length);
+    for (let i = 0; i < countryIndices.length; i++) {
+      const ci = countryIndices[i];
+      const c = countries[ci];
+      if (!c || c.tiles === 0) continue;
+      const k = ++seen[ci];
+      let list = this.homeTiles.get(c.id);
+      if (!list) this.homeTiles.set(c.id, (list = []));
+      if (list.length < HOME_SAMPLE_CAP) list.push(i);
+      else {
+        const j = (Math.random() * k) | 0;
+        if (j < HOME_SAMPLE_CAP) list[j] = i;
+      }
+    }
+  }
+
+  private selectRivals(): void {
+    const player = this.playerFaction();
+    const byRegion = new Map<number, FactionId[]>();
+    for (const f of FACTIONS) {
+      if (f.id === player || f.tiles < 5) continue;
+      let list = byRegion.get(f.region);
+      if (!list) byRegion.set(f.region, (list = []));
+      list.push(f.id);
+    }
+    for (const [reg, list] of byRegion.entries()) {
+      list.sort((a, b) => {
+        const fa = FACTIONS.find((x) => x.id === a)?.tiles ?? 0;
+        const fb = FACTIONS.find((x) => x.id === b)?.tiles ?? 0;
+        return fb * (0.4 + Math.random()) - fa * (0.4 + Math.random());
+      });
+      byRegion.set(reg, list);
+    }
+    const regions = Array.from(byRegion.keys()).sort(() => Math.random() - 0.5);
+    const chosen: FactionId[] = [];
+    const cursors = new Map<number, number>();
+    let added = true;
+    while (chosen.length < this.aiCount && added) {
+      added = false;
+      for (const r of regions) {
+        if (chosen.length >= this.aiCount) break;
+        const list = byRegion.get(r)!;
+        const idx = cursors.get(r) ?? 0;
+        if (idx < list.length) {
+          chosen.push(list[idx]);
+          cursors.set(r, idx + 1);
+          added = true;
+        }
+      }
+    }
+    this.activePool = chosen;
   }
 
   private rebuild(): void {
@@ -46,7 +139,6 @@ export class BotSimulator {
       const list = this.frontier(o);
       const k = (seen.get(o) ?? 0) + 1;
       seen.set(o, k);
-      // Reservoir sampling keeps a uniform sample of each faction's tiles.
       if (list.length < FRONTIER_CAP) list.push(i);
       else {
         const j = (Math.random() * k) | 0;
@@ -62,14 +154,16 @@ export class BotSimulator {
   }
 
   private tick(): void {
-    const steps = Math.random() < 0.35 ? 2 : 1;
-    for (let s = 0; s < steps; s++) this.step();
+    const cfg = DIFFICULTY_CFG[this.difficulty];
+    const steps = cfg.minSteps + (Math.random() < cfg.extraChance ? 1 : 0);
+    for (let s = 0; s < steps; s++) this.step(cfg.contestPlayer);
   }
 
-  private step(): void {
+  private step(contestPlayer: number): void {
+    if (this.activePool.length === 0) return;
     const player = this.playerFaction();
-    const bots = FACTIONS.filter((f) => f.id !== player);
-    const fid = bots[(Math.random() * bots.length) | 0].id;
+    const fid = this.activePool[(Math.random() * this.activePool.length) | 0];
+    if (fid === player) return;
     const list = this.frontier(fid);
 
     if (list.length === 0 || Math.random() < COLONY_CHANCE) {
@@ -83,19 +177,19 @@ export class BotSimulator {
         swapRemove(list, k);
         continue;
       }
-      const target = this.pickNeighbor(tile, fid, player);
+      const target = this.pickNeighbor(tile, fid, player, contestPlayer);
       if (target === -2) {
-        swapRemove(list, k); // fully interior tile
+        swapRemove(list, k);
         continue;
       }
       if (target < 0) continue;
-      this.adapter.claim(target, fid, { source: 'bot' });
-      this.remember(list, target);
+      const outcome = this.adapter.claimWithOutcome(target, fid, { source: 'bot' });
+      if (outcome.event) this.remember(list, target);
       return;
     }
   }
 
-  private pickNeighbor(tile: number, fid: FactionId, player: FactionId | null): number {
+  private pickNeighbor(tile: number, fid: FactionId, player: FactionId | null, contestPlayer: number): number {
     const { cells, index } = this.adapter.land;
     const free: number[] = [];
     const enemy: number[] = [];
@@ -109,11 +203,22 @@ export class BotSimulator {
     if (free.length) return free[(Math.random() * free.length) | 0];
     if (!enemy.length) return -2;
     const e = enemy[(Math.random() * enemy.length) | 0];
-    const contest = this.adapter.ownerOf(e) === player ? 0.1 : 0.3;
+    const contest = this.adapter.ownerOf(e) === player ? contestPlayer : 0.25;
     return Math.random() < contest ? e : -1;
   }
 
   private seed(fid: FactionId, list: number[]): void {
+    const homes = this.homeTiles.get(fid);
+    if (homes && homes.length) {
+      for (let i = 0; i < Math.min(8, homes.length); i++) {
+        const t = homes[(Math.random() * homes.length) | 0];
+        if (this.adapter.ownerOf(t) === null) {
+          this.adapter.claim(t, fid, { source: 'bot' });
+          this.remember(list, t);
+          return;
+        }
+      }
+    }
     const n = this.adapter.land.cells.length;
     for (let i = 0; i < 16; i++) {
       const t = (Math.random() * n) | 0;

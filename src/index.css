@@ -8,6 +8,8 @@
 :root {
   --bg-inner: #0a1324;
   --bg-outer: #020308;
+  --hud-scale: 1;
+  --hud-alpha: 0.9;
   color-scheme: dark;
 }
 
@@ -30,13 +32,21 @@ body {
 }
 
 .glass {
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.065), rgba(255, 255, 255, 0.03));
+  background: linear-gradient(
+    180deg,
+    rgba(16, 22, 34, calc(var(--hud-alpha) * 0.78)),
+    rgba(10, 14, 24, calc(var(--hud-alpha) * 0.86))
+  );
   backdrop-filter: blur(18px) saturate(140%);
   -webkit-backdrop-filter: blur(18px) saturate(140%);
-  border: 1px solid rgba(255, 255, 255, 0.09);
+  border: 1px solid rgba(255, 255, 255, 0.1);
   box-shadow:
-    0 10px 30px -12px rgba(0, 0, 0, 0.7),
+    0 12px 32px -12px rgba(0, 0, 0, 0.72),
     inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.hud-scaled {
+  transform: scale(var(--hud-scale));
 }
 
 @keyframes bump {
@@ -61,7 +71,7 @@ body {
   from { opacity: 0; }
   to { opacity: 1; }
 }
-.animate-fade { animation: fade-in 300ms ease both; }
+.animate-fade { animation: fade-in 280ms ease both; }
 
 @keyframes ping-dot {
   0% { transform: scale(1); opacity: 0.8; }
@@ -69,4 +79,33 @@ body {
 }
 .animate-ping-dot { animation: ping-dot 1.6s cubic-bezier(0, 0, 0.2, 1) infinite; }
 
-.scroll-thin { scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.15) transparent; }
+.scroll-thin { scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.16) transparent; }
+
+/* Custom range slider */
+input[type="range"].hex-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.14);
+  outline: none;
+}
+input[type="range"].hex-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #f8fafc;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
+  cursor: pointer;
+}
+input[type="range"].hex-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border: none;
+  border-radius: 9999px;
+  background: #f8fafc;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
+  cursor: pointer;
+}
