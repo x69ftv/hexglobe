@@ -1,8 +1,11 @@
 import { sound } from '../audio/soundEngine';
+import { GLOBE_RADIUS } from '../globe/geo';
 import { ABILITY_IDS } from './abilities';
+import { authStore } from './auth';
 import { addAbility, addTokens } from './economy';
 import { countryIdOf } from './factions';
-import { profileStore, sessionStore, type MegaStanding, type QuizQuestion, type QuizRewardItem } from './profile';
+import { profileStore, sessionStore, type MegaStanding, type QuizProvinceTarget, type QuizQuestion, type QuizRewardItem } from './profile';
+import type { LandData } from './types';
 import type { MegaEventMsg, WebSocketGameStateAdapter } from './WebSocketGameStateAdapter';
 
 interface FullQuestion extends QuizQuestion {
@@ -10,7 +13,7 @@ interface FullQuestion extends QuizQuestion {
 }
 
 function randomReward(): QuizRewardItem {
-  if (Math.random() < 0.72) {
+  if (Math.random() < 0.78) {
     const ability = ABILITY_IDS[(Math.random() * ABILITY_IDS.length) | 0];
     return { kind: 'ability', ability };
   }
@@ -24,11 +27,8 @@ function applyRewards(rewards: QuizRewardItem[]): void {
   }
 }
 
-/**
- * Manages both Random Solo Quizzes (1 question, 15s timer, 1 reward) and
- * Server-Wide / Single-Player 5-Question Mega Quizzes (15s countdown, 5x10s,
- * 3x reward for clear winner, 2x reward for every tied 1st-place player).
- */
+let flySeqLocal = 1000;
+
 export class QuizController {
   private bank: FullQuestion[] = [];
   private soloTimer: ReturnType<typeof setTimeout> | undefined;
@@ -36,6 +36,7 @@ export class QuizController {
   private spMegaActive: {
     eventId: string;
     questions: FullQuestion[];
+    province: QuizProvinceTarget | null;
     qIdx: number;
     myScore: number;
     answered: boolean;
@@ -45,7 +46,10 @@ export class QuizController {
   } | null = null;
   private megaUnsub: (() => void) | null = null;
 
-  constructor(private readonly remoteAdapter: WebSocketGameStateAdapter) {
+  constructor(
+    private readonly remoteAdapter: WebSocketGameStateAdapter,
+    private readonly land: LandData,
+  ) {
     void this.loadBank();
     this.megaUnsub = remoteAdapter.subscribeMega((msg) => this.handleServerMega(msg));
     this.scheduleNextSoloQuiz();
@@ -59,31 +63,56 @@ export class QuizController {
     } catch { /* ignore */ }
   }
 
+  private pickQuizProvince(flagCode?: string | null): QuizProvinceTarget | null {
+    const provs = this.land.provinces;
+    if (!provs.length) return null;
+    if (flagCode) {
+      const ci = this.land.countries.findIndex((c) => c.code === flagCode.toLowerCase());
+      if (ci >= 0) {
+        const matches = provs.filter((p) => p.countryIdx === ci);
+        if (matches.length) {
+          const p = matches[(Math.random() * matches.length) | 0];
+          return { id: p.id, name: p.name, lat: p.lat ?? this.land.countries[ci].lat, lng: p.lng ?? this.land.countries[ci].lng };
+        }
+      }
+    }
+    const p = provs[(Math.random() * provs.length) | 0];
+    return { id: p.id, name: p.name, lat: p.lat ?? 32, lng: p.lng ?? 20 };
+  }
+
+  flyToActiveQuizProvince(): void {
+    const s = sessionStore.get();
+    const target = s.megaQuiz?.province ?? s.soloQuiz?.province;
+    if (!target) return;
+    sessionStore.set({
+      flyTarget: { lat: target.lat, lng: target.lng, distance: GLOBE_RADIUS * 1.48, seq: flySeqLocal++ },
+    });
+    sound.tick();
+  }
+
   // ---------------------------------------------------------------------------
   // Random Solo Quiz
   // ---------------------------------------------------------------------------
 
   private scheduleNextSoloQuiz(): void {
     clearTimeout(this.soloTimer);
-    // 2.5 to 4.5 minutes randomized.
     const delay = (2.5 + Math.random() * 2.0) * 60_000;
     this.soloTimer = setTimeout(() => {
       const s = sessionStore.get();
-      if (s.mode !== 'menu' && !s.soloQuiz && !s.megaQuiz) {
-        this.triggerSoloQuiz();
-      } else {
-        this.scheduleNextSoloQuiz();
-      }
+      if (s.mode !== 'menu' && !s.soloQuiz && !s.megaQuiz) this.triggerSoloQuiz();
+      else this.scheduleNextSoloQuiz();
     }, delay);
   }
 
   triggerSoloQuiz(): void {
     if (!this.bank.length) return;
     const q = this.bank[(Math.random() * this.bank.length) | 0];
+    const province = this.pickQuizProvince(q.flagCode);
     sessionStore.set({
       soloQuiz: {
         phase: 'ready',
         question: q,
+        province,
         endsAt: 0,
         selected: null,
         correct: null,
@@ -95,6 +124,11 @@ export class QuizController {
   openSoloQuiz(): void {
     const cur = sessionStore.get().soloQuiz;
     if (!cur || cur.phase !== 'ready') return;
+    if (cur.province) {
+      sessionStore.set({
+        flyTarget: { lat: cur.province.lat, lng: cur.province.lng, distance: GLOBE_RADIUS * 1.5, seq: flySeqLocal++ },
+      });
+    }
     sound.tick();
     const endsAt = Date.now() + 15_000;
     sessionStore.set({ soloQuiz: { ...cur, phase: 'active', endsAt } });
@@ -130,7 +164,7 @@ export class QuizController {
   }
 
   // ---------------------------------------------------------------------------
-  // Mega Quiz (Server-Wide in Multiplayer, AI-rivaled in Single Player)
+  // Mega Quiz
   // ---------------------------------------------------------------------------
 
   private scheduleNextSpMega(): void {
@@ -151,11 +185,13 @@ export class QuizController {
     }
     if (!this.bank.length || this.spMegaActive) return;
     const pool = this.bank.slice().sort(() => Math.random() - 0.5).slice(0, 5);
+    const province = this.pickQuizProvince();
     const eventId = `sp-mega-${Date.now()}`;
     const startsAt = Date.now() + countdownMs;
     this.spMegaActive = {
       eventId,
       questions: pool,
+      province,
       qIdx: -1,
       myScore: 0,
       answered: false,
@@ -172,6 +208,7 @@ export class QuizController {
         phase: 'countdown',
         eventId,
         joined: false,
+        province,
         startsAt,
         total: 5,
         myScore: 0,
@@ -183,13 +220,18 @@ export class QuizController {
   joinMegaQuiz(): void {
     const cur = sessionStore.get().megaQuiz;
     if (!cur || cur.phase !== 'countdown') return;
+    if (cur.province) {
+      sessionStore.set({
+        flyTarget: { lat: cur.province.lat, lng: cur.province.lng, distance: GLOBE_RADIUS * 1.5, seq: flySeqLocal++ },
+      });
+    }
     sound.tick();
     const fid = profileStore.get().factionId;
     if (sessionStore.get().mode === 'multiplayer') {
       this.remoteAdapter.sendRaw({
         t: 'mega_join',
         eventId: cur.eventId,
-        playerName: 'Commander',
+        playerName: authStore.get().username,
         countryId: countryIdOf(fid),
       });
     }
@@ -198,21 +240,15 @@ export class QuizController {
 
   answerMegaQuiz(choice: number): void {
     const cur = sessionStore.get().megaQuiz;
-    if (!cur || cur.phase !== 'question' || cur.selected !== null && cur.selected !== undefined) return;
+    if (!cur || cur.phase !== 'question' || (cur.selected !== null && cur.selected !== undefined)) return;
     sound.tick();
 
     if (sessionStore.get().mode === 'multiplayer') {
-      this.remoteAdapter.sendRaw({
-        t: 'mega_answer',
-        eventId: cur.eventId,
-        qIdx: cur.qIdx,
-        choice,
-      });
+      this.remoteAdapter.sendRaw({ t: 'mega_answer', eventId: cur.eventId, qIdx: cur.qIdx, choice });
       sessionStore.set({ megaQuiz: { ...cur, selected: choice } });
       return;
     }
 
-    // Single Player immediate answer feedback.
     const sp = this.spMegaActive;
     if (!sp || sp.answered) return;
     sp.answered = true;
@@ -220,13 +256,7 @@ export class QuizController {
     const correct = choice === q.answer;
     if (correct) sp.myScore++;
     sessionStore.set({
-      megaQuiz: {
-        ...cur,
-        selected: choice,
-        lastCorrect: correct,
-        lastCorrectIndex: q.answer,
-        myScore: sp.myScore,
-      },
+      megaQuiz: { ...cur, selected: choice, lastCorrect: correct, lastCorrectIndex: q.answer, myScore: sp.myScore },
     });
   }
 
@@ -241,20 +271,11 @@ export class QuizController {
     const sp = this.spMegaActive;
     if (!sp) return;
     const cur = sessionStore.get().megaQuiz;
-    if (!cur || !cur.joined) {
-      this.dismissMegaQuiz();
-      return;
-    }
+    if (!cur || !cur.joined) { this.dismissMegaQuiz(); return; }
     sp.qIdx++;
-    if (sp.qIdx >= sp.questions.length) {
-      this.finishSpMega();
-      return;
-    }
+    if (sp.qIdx >= sp.questions.length) { this.finishSpMega(); return; }
     sp.answered = false;
-    // Simulate AI answers for this question.
-    for (const bot of sp.ai) {
-      if (Math.random() < bot.skill) bot.score++;
-    }
+    for (const bot of sp.ai) if (Math.random() < bot.skill) bot.score++;
     const q = sp.questions[sp.qIdx];
     sessionStore.set({
       megaQuiz: {
@@ -276,7 +297,7 @@ export class QuizController {
     if (!sp) return;
     const myCid = countryIdOf(profileStore.get().factionId);
     const standings: MegaStanding[] = [
-      { id: 'you', name: 'You', countryId: myCid, score: sp.myScore },
+      { id: 'you', name: authStore.get().username, countryId: myCid, score: sp.myScore },
       ...sp.ai.map((b) => ({ id: b.id, name: b.name, countryId: b.countryId, score: b.score })),
     ].sort((a, b) => b.score - a.score);
 
@@ -296,14 +317,8 @@ export class QuizController {
     if (cur) {
       sessionStore.set({
         megaQuiz: {
-          ...cur,
-          phase: 'results',
-          standings,
-          winnerCount: winners.length,
-          isTie: winners.length >= 2,
-          rewardMultiplier,
-          rewards,
-          myScore: sp.myScore,
+          ...cur, phase: 'results', standings, winnerCount: winners.length,
+          isTie: winners.length >= 2, rewardMultiplier, rewards, myScore: sp.myScore,
         },
       });
     }
@@ -318,6 +333,7 @@ export class QuizController {
           phase: 'countdown',
           eventId: msg.eventId as string,
           joined: false,
+          province: (msg.province as QuizProvinceTarget) ?? this.pickQuizProvince(),
           startsAt: msg.startsAt as number,
           total: (msg.total as number) ?? 5,
           myScore: 0,
@@ -329,6 +345,7 @@ export class QuizController {
           phase: 'question',
           eventId: msg.eventId as string,
           joined: true,
+          province: (msg.province as QuizProvinceTarget) ?? cur?.province ?? null,
           qIdx: msg.qIdx as number,
           total: msg.total as number,
           question: {

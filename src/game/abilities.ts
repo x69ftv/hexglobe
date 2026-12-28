@@ -40,9 +40,9 @@ export const ABILITIES: AbilityDef[] = [
   {
     id: 'shield',
     name: 'Shield',
-    shortDesc: 'Adds +1 hit-based shield layer to a friendly tile (max 8/tile, 80 stock).',
-    cost: 45,
-    cooldownSec: 0.25,
+    shortDesc: 'Adds +1 numbered shield layer to a friendly tile (max 8/tile, 80 stock).',
+    cost: 25,
+    cooldownSec: 0.2,
     targeted: true,
     previewMode: 2,
   },

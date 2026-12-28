@@ -1,5 +1,6 @@
 interface CountryFlagProps {
   code?: string | null;
+  formableId?: string | null;
   size?: 'xs' | 'sm' | 'md' | 'lg';
   className?: string;
 }
@@ -12,11 +13,33 @@ const SIZE_CLASSES: Record<NonNullable<CountryFlagProps['size']>, string> = {
 };
 
 /**
- * Renders a crisp 4:3 SVG country flag via `flag-icons` CSS classes.
- * Never uses Unicode emoji flags (Windows renders them as two-letter text).
+ * Renders crisp 4:3 flags/emblems:
+ * - Formable empires -> `/flags/emblems/<formableId>.svg`
+ * - Kurdistan (`kur` / `KUR`) -> `/flags/kur.svg`
+ * - All 250 ISO countries -> `flag-icons` SVGs
  */
-export function CountryFlag({ code, size = 'sm', className = '' }: CountryFlagProps) {
+export function CountryFlag({ code, formableId, size = 'sm', className = '' }: CountryFlagProps) {
+  if (formableId) {
+    return (
+      <img
+        src={`${import.meta.env.BASE_URL}flags/emblems/${formableId}.svg`}
+        alt=""
+        className={`inline-block shrink-0 object-cover ring-1 ring-amber-300/40 ${SIZE_CLASSES[size]} ${className}`}
+        aria-hidden
+      />
+    );
+  }
   const clean = (code ?? '').toLowerCase();
+  if (clean === 'kur') {
+    return (
+      <img
+        src={`${import.meta.env.BASE_URL}flags/kur.svg`}
+        alt=""
+        className={`inline-block shrink-0 object-cover ring-1 ring-white/20 ${SIZE_CLASSES[size]} ${className}`}
+        aria-hidden
+      />
+    );
+  }
   if (!clean) {
     return (
       <span

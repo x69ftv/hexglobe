@@ -5,7 +5,8 @@ import type { GameController } from '../game/GameController';
 import { sessionStore, type QuizRewardItem } from '../game/profile';
 import { useStore } from '../lib/store';
 import { CountryFlag } from './CountryFlag';
-import { IconClose, IconTrophy } from './icons';
+import { IconClose } from './icons';
+import { PicQuizBeacon, PicTrophy } from './PictureIcons';
 
 function formatReward(r: QuizRewardItem): string {
   if (r.kind === 'ability' && r.ability) return `+1 ${ABILITY_BY_ID.get(r.ability)?.name ?? r.ability}`;
@@ -25,22 +26,30 @@ export function QuizOverlay({ game }: { game: GameController }) {
 
   return (
     <>
-      {/* Random Solo Quiz: non-blocking floating pill */}
+      {/* High-contrast pulsing "NEW QUIZ" HUD button (pans camera straight to quiz province) */}
       {solo?.phase === 'ready' && (
         <div className="pointer-events-auto absolute top-20 left-1/2 -translate-x-1/2">
           <button
-            onClick={() => game.quizzes.openSoloQuiz()}
-            className="glass animate-rise flex items-center gap-2 rounded-full border border-amber-300/40 px-4 py-2 text-[12.5px] font-semibold text-amber-200 shadow-[0_0_24px_rgba(252,211,77,0.28)] transition-transform hover:scale-105"
+            onClick={() => {
+              game.quizzes.flyToActiveQuizProvince();
+              game.quizzes.openSoloQuiz();
+            }}
+            className="animate-rise flex items-center gap-2.5 rounded-full border-2 border-amber-200 bg-gradient-to-r from-amber-500 to-orange-500 px-5 py-2 text-[13px] font-black tracking-wide text-slate-950 shadow-[0_0_32px_rgba(251,191,36,0.65)] transition-transform hover:scale-105 active:scale-95"
           >
-            <span className="h-2 w-2 animate-pulse rounded-full bg-amber-300" />
-            Quick Quiz Ready! · 15s
+            <PicQuizBeacon size={22} />
+            <span className="animate-pulse">NEW QUIZ</span>
+            {solo.province && (
+              <span className="hidden rounded-full bg-slate-950/20 px-2 py-0.5 text-[11px] font-bold sm:inline">
+                {solo.province.name}
+              </span>
+            )}
           </button>
         </div>
       )}
 
       {/* Solo Quiz Active / Result Card */}
       {solo && (solo.phase === 'active' || solo.phase === 'result') && (
-        <div className="animate-fade pointer-events-auto absolute inset-0 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]">
+        <div className="animate-fade pointer-events-auto absolute inset-0 z-30 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]">
           <div className="glass animate-rise relative w-full max-w-[420px] rounded-3xl p-5">
             <button
               onClick={() => game.quizzes.dismissSoloQuiz()}
@@ -51,20 +60,20 @@ export function QuizOverlay({ game }: { game: GameController }) {
             </button>
 
             <div className="flex items-center justify-between pr-8">
-              <span className="text-[10px] font-semibold tracking-[0.18em] text-amber-300 uppercase">
-                Quick Quiz · {solo.question.category}
+              <span className="flex items-center gap-1.5 text-[10.5px] font-bold tracking-[0.16em] text-amber-300 uppercase">
+                <PicQuizBeacon size={16} /> NEW QUIZ · {solo.question.category}
               </span>
               {solo.phase === 'active' && (
-                <span className="font-mono text-[11px] font-semibold text-white tabular-nums">
+                <span className="font-mono text-[11px] font-bold text-white tabular-nums">
                   {Math.max(0, Math.ceil((solo.endsAt - now) / 1000))}s
                 </span>
               )}
             </div>
 
             {solo.phase === 'active' && (
-              <div className="mt-2 h-1 overflow-hidden rounded-full bg-white/10">
+              <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-white/10">
                 <div
-                  className="h-full bg-amber-300 transition-[width] duration-200"
+                  className="h-full bg-amber-400 transition-[width] duration-200"
                   style={{ width: `${Math.max(0, Math.min(100, ((solo.endsAt - now) / 15_000) * 100))}%` }}
                 />
               </div>
@@ -105,7 +114,7 @@ export function QuizOverlay({ game }: { game: GameController }) {
                 <div className="text-[12.5px]">
                   {solo.correct ? (
                     <span className="font-semibold text-emerald-300">
-                      Correct! Reward: {solo.reward ? formatReward(solo.reward) : '+1 Reward'}
+                      Correct! {solo.reward ? formatReward(solo.reward) : '+1 Reward'}
                     </span>
                   ) : (
                     <span className="text-rose-200">Not quite — better luck next time!</span>
@@ -123,24 +132,24 @@ export function QuizOverlay({ game }: { game: GameController }) {
         </div>
       )}
 
-      {/* Server-Wide Mega Quiz: 15s countdown banner */}
+      {/* Server-Wide Mega Quiz: High-contrast pulsing NEW QUIZ banner */}
       {mega?.phase === 'countdown' && (
         <div className="pointer-events-auto absolute top-16 left-1/2 -translate-x-1/2">
-          <div className="glass animate-rise flex items-center gap-3 rounded-full border border-sky-400/45 px-4 py-2 shadow-[0_0_28px_rgba(56,189,248,0.3)]">
-            <IconTrophy className="text-amber-300" />
-            <span className="text-[12.5px] font-semibold text-white">
-              Mega Quiz in {Math.max(0, Math.ceil(((mega.startsAt ?? now) - now) / 1000))}s
+          <div className="flex items-center gap-2.5 rounded-full border-2 border-amber-200 bg-gradient-to-r from-sky-600 to-amber-600 px-4 py-2 shadow-[0_0_32px_rgba(251,191,36,0.45)]">
+            <PicQuizBeacon size={22} />
+            <span className="text-[12.5px] font-black text-white">
+              NEW QUIZ in {Math.max(0, Math.ceil(((mega.startsAt ?? now) - now) / 1000))}s
             </span>
             {mega.joined ? (
-              <span className="rounded-full bg-emerald-400/20 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-200">
+              <span className="rounded-full bg-emerald-400/25 px-2.5 py-0.5 text-[11px] font-bold text-emerald-100">
                 Joined!
               </span>
             ) : (
               <button
                 onClick={() => game.quizzes.joinMegaQuiz()}
-                className="rounded-full bg-sky-500 px-3 py-1 text-[11px] font-bold text-white hover:bg-sky-400"
+                className="rounded-full bg-amber-300 px-3 py-1 text-[11px] font-black text-slate-950 hover:bg-amber-200"
               >
-                Join (5 Qs · 3× Prize)
+                Join (3× Prize)
               </button>
             )}
           </div>
@@ -149,11 +158,11 @@ export function QuizOverlay({ game }: { game: GameController }) {
 
       {/* Mega Quiz Active Question */}
       {mega?.phase === 'question' && mega.question && (
-        <div className="animate-fade pointer-events-auto absolute inset-0 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]">
+        <div className="animate-fade pointer-events-auto absolute inset-0 z-30 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]">
           <div className="glass animate-rise w-full max-w-[440px] rounded-3xl p-5">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-[10.5px] font-semibold tracking-[0.16em] text-sky-300 uppercase">
-                <IconTrophy className="h-3.5 w-3.5 text-amber-300" />
+                <PicTrophy size={16} />
                 Mega Quiz · Q{(mega.qIdx ?? 0) + 1}/{mega.total}
               </div>
               <div className="flex items-center gap-3 font-mono text-[11px]">
@@ -164,7 +173,7 @@ export function QuizOverlay({ game }: { game: GameController }) {
               </div>
             </div>
 
-            <div className="mt-2 h-1 overflow-hidden rounded-full bg-white/10">
+            <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-white/10">
               <div
                 className="h-full bg-sky-400 transition-[width] duration-150"
                 style={{ width: `${Math.max(0, Math.min(100, (((mega.endsAt ?? now) - now) / 10_000) * 100))}%` }}
@@ -204,9 +213,9 @@ export function QuizOverlay({ game }: { game: GameController }) {
         </div>
       )}
 
-      {/* Mega Quiz Results Podium */}
+      {/* Mega Quiz Results */}
       {mega?.phase === 'results' && (
-        <div className="animate-fade pointer-events-auto absolute inset-0 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]">
+        <div className="animate-fade pointer-events-auto absolute inset-0 z-30 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]">
           <div className="glass animate-rise relative w-full max-w-[420px] rounded-3xl p-5">
             <button
               onClick={() => game.quizzes.dismissMegaQuiz()}
@@ -217,7 +226,7 @@ export function QuizOverlay({ game }: { game: GameController }) {
             </button>
 
             <div className="flex items-center gap-2 text-amber-300">
-              <IconTrophy />
+              <PicTrophy size={20} />
               <span className="text-[11px] font-bold tracking-[0.18em] uppercase">Mega Quiz Results</span>
             </div>
             <h3 className="mt-1 text-xl font-bold text-white">

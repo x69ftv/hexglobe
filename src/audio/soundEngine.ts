@@ -180,6 +180,49 @@ class SoundEngine {
     o.stop(t + 0.14);
   }
 
+  /** Majestic brass-like rising fanfare when forming an empire or union. */
+  formationFanfare(): void {
+    if (!settingsStore.get().questChime) return;
+    const ctx = this.ready();
+    if (!ctx) return;
+    const t = ctx.currentTime + 0.02;
+    [261.63, 329.63, 392.0, 523.25, 659.25, 783.99].forEach((f, i) => {
+      this.bell(f, t + i * 0.08, 0.2, 2.2);
+    });
+  }
+
+  /** Dramatic descending shatter crunch when an active empire collapses. */
+  collapseShatter(): void {
+    if (!settingsStore.get().questChime) return;
+    const ctx = this.ready();
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    const freqs = [660, 490, 340, 210, 120];
+    freqs.forEach((f, i) => {
+      const o = ctx.createOscillator();
+      o.type = i < 2 ? 'sawtooth' : 'triangle';
+      o.frequency.setValueAtTime(f, t + i * 0.06);
+      o.frequency.exponentialRampToValueAtTime(f * 0.45, t + i * 0.06 + 0.28);
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 1800 - i * 260;
+      const g = ctx.createGain();
+      env(g.gain, t + i * 0.06, 0.003, 0.16, 0.34);
+      o.connect(lp).connect(g).connect(this.bus);
+      o.start(t + i * 0.06);
+      o.stop(t + i * 0.06 + 0.4);
+    });
+    const src = ctx.createBufferSource();
+    src.buffer = this.noise;
+    const hp = ctx.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.value = 1400;
+    const g2 = ctx.createGain();
+    env(g2.gain, t, 0.005, 0.25, 0.32);
+    src.connect(hp).connect(g2).connect(this.bus);
+    src.start(t, 0, 0.36);
+  }
+
   private bell(freq: number, t: number, peak: number, decay: number): void {
     const ctx = this.ctx!;
     const out = ctx.createGain();

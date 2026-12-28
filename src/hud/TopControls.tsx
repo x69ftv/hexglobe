@@ -1,10 +1,12 @@
 import { useState, type ReactNode } from 'react';
 import { sound } from '../audio/soundEngine';
+import { authStore } from '../game/auth';
 import { economyStore, getActiveMilestones } from '../game/economy';
 import type { GameController } from '../game/GameController';
 import { profileStore, sessionStore } from '../game/profile';
 import { useStore } from '../lib/store';
 import { IconBorders, IconBots, IconMute, IconSettings, IconShop, IconSound } from './icons';
+import { PicAccount, PicCrown } from './PictureIcons';
 import { ShopDrawer } from './ShopDrawer';
 
 export function TopControls({ game }: { game: GameController }) {
@@ -15,6 +17,7 @@ export function TopControls({ game }: { game: GameController }) {
   const borders = useStore(profileStore, (s) => s.bordersVisible);
   const profile = useStore(profileStore, (s) => s);
   const tiers = useStore(economyStore, (s) => s.milestoneTiers);
+  const auth = useStore(authStore, (s) => s);
   const unread = getActiveMilestones(profile.totalCaptures, profile.regionsCaptured.length, profile.bestTerritory, tiers).some(
     (m) => m.complete,
   );
@@ -22,6 +25,26 @@ export function TopControls({ game }: { game: GameController }) {
   return (
     <div className="hud-scaled origin-top-right flex flex-col items-end gap-2">
       <div className="glass pointer-events-auto flex items-center gap-0.5 rounded-full p-1">
+        <RoundButton
+          label="Formations & Unions"
+          active={false}
+          onClick={() => {
+            sound.tick();
+            sessionStore.set({ formationsOpen: true });
+          }}
+        >
+          <PicCrown size={19} />
+        </RoundButton>
+        <RoundButton
+          label="Account"
+          active={!auth.isGuest}
+          onClick={() => {
+            sound.tick();
+            sessionStore.set({ accountOpen: true });
+          }}
+        >
+          <PicAccount size={19} loggedIn={!auth.isGuest} />
+        </RoundButton>
         <RoundButton
           label="Shop & Milestones"
           active={shopOpen}
@@ -32,13 +55,10 @@ export function TopControls({ game }: { game: GameController }) {
         >
           <IconShop />
           {unread && (
-            <span className="absolute top-1.5 right-1.5 h-2 w-2">
-              <span className="animate-ping-dot absolute inset-0 rounded-full bg-amber-300" />
-              <span className="absolute inset-0 rounded-full bg-amber-300 ring-2 ring-[#0b1220]" />
-            </span>
+            <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-amber-300 ring-2 ring-[#0b1220]" />
           )}
         </RoundButton>
-        <RoundButton label={borders ? 'Hide country borders' : 'Show country borders'} active={borders} onClick={() => game.toggleBorders()}>
+        <RoundButton label={borders ? 'Hide borders' : 'Show borders'} active={borders} onClick={() => game.toggleBorders()}>
           <IconBorders className={borders ? '' : 'text-white/40'} />
         </RoundButton>
         <div className="mx-0.5 h-5 w-px bg-white/10" />
@@ -46,9 +66,8 @@ export function TopControls({ game }: { game: GameController }) {
           {muted ? <IconMute className="text-white/45" /> : <IconSound />}
         </RoundButton>
         {mode === 'singleplayer' && (
-          <RoundButton label={bots ? 'Pause AI rivals' : 'Resume AI rivals'} active={bots} onClick={() => game.toggleBots()}>
+          <RoundButton label={bots ? 'Pause AI' : 'Resume AI'} active={bots} onClick={() => game.toggleBots()}>
             <IconBots className={bots ? '' : 'text-white/40'} />
-            {bots && <span className="absolute right-2 bottom-1.5 h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]" />}
           </RoundButton>
         )}
         <RoundButton

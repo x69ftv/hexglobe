@@ -8,6 +8,7 @@ export default defineConfig({
     proxy: {
       '/ws': { target: 'ws://localhost:3001', ws: true, changeOrigin: true },
       '/status': { target: 'http://localhost:3001', changeOrigin: true },
+      '/api': { target: 'http://localhost:3001', changeOrigin: true },
       '/trigger-mega-quiz': { target: 'http://localhost:3001', changeOrigin: true },
     },
   },

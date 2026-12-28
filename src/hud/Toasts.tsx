@@ -1,12 +1,13 @@
 import { useStore } from '../lib/store';
 import { withAlpha } from '../lib/color';
 import { sessionStore } from '../game/profile';
-import { IconFlag, IconShieldCheck } from './icons';
+import { IconFlag } from './icons';
+import { PicAccount, PicCrown, PicShatteredCrown, PicShield } from './PictureIcons';
 
 export function Toasts() {
   const toasts = useStore(sessionStore, (s) => s.toasts);
   return (
-    <div className="pointer-events-none absolute top-14 left-1/2 flex w-[min(92vw,360px)] -translate-x-1/2 flex-col gap-2">
+    <div className="pointer-events-none absolute top-14 left-1/2 z-20 flex w-[min(92vw,360px)] -translate-x-1/2 flex-col gap-2">
       {toasts.map((t) => (
         <div
           key={t.id}
@@ -16,7 +17,13 @@ export function Toasts() {
           {t.kind === 'province' ? (
             <IconFlag className="mt-0.5 text-amber-300" />
           ) : t.kind === 'shield' ? (
-            <IconShieldCheck className="mt-0.5 text-sky-300" />
+            <PicShield size={18} className="mt-0.5" />
+          ) : t.kind === 'formation' ? (
+            <PicCrown size={18} className="mt-0.5" />
+          ) : t.kind === 'collapse' ? (
+            <PicShatteredCrown size={18} className="mt-0.5" />
+          ) : t.kind === 'auth' ? (
+            <PicAccount size={18} className="mt-0.5" />
           ) : null}
           <div className="min-w-0 flex-1">
             <div className="text-[12px] font-semibold text-white">{t.title}</div>

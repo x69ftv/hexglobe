@@ -1,7 +1,8 @@
+import { authStore } from './auth';
 import { countryIdOf } from './factions';
 import { LocalGameStateAdapter, type ClaimOptions, type ClaimOutcome } from './GameStateAdapter';
 import { decodeUint16Rle } from './rle';
-import type { ClaimEvent, FactionId, LandData, ProvinceConqueredEvent } from './types';
+import type { ActiveFormation, ClaimEvent, FactionId, LandData, ProvinceConqueredEvent } from './types';
 
 export type ConnectionStatus = 'connecting' | 'live' | 'reconnecting' | 'offline';
 
@@ -38,10 +39,19 @@ export interface AbilityBroadcastEvent {
   countryId: number;
 }
 
+export type FormationBroadcastEvent =
+  | { type: 'snapshot'; formations: Record<number, ActiveFormation> }
+  | { type: 'formed'; countryId: number; formation: ActiveFormation; byName: string }
+  | { type: 'collapsed'; countryId: number; formableId: string; empireName: string; originalName: string; cooldownUntil: number }
+  | { type: 'error'; message: string };
+
 export type StatusListener = (state: ConnectionState) => void;
 export type MegaListener = (msg: MegaEventMsg) => void;
 export type AbilityBroadcastListener = (ev: AbilityBroadcastEvent) => void;
 export type ChatListener = (msgs: ChatMessage[], isHistory: boolean) => void;
+export type ChatErrorListener = (message: string) => void;
+export type BlockedListener = (code: string, message: string) => void;
+export type FormationListener = (ev: FormationBroadcastEvent) => void;
 
 export function defaultWsUrl(): string {
   const envUrl = import.meta.env.VITE_WS_URL as string | undefined;
@@ -59,15 +69,11 @@ export function defaultStatusUrl(): string {
   return '/status';
 }
 
-/**
- * Single-lobby Global Multiplayer WebSocket adapter.
- * Authoritatively syncs tile claims, hit-based shields (0..8), Bombs, Spears,
- * Province Conquest bonuses, Global Chat, contributors, and Mega Quizzes.
- */
 export class WebSocketGameStateAdapter extends LocalGameStateAdapter {
   override readonly mode = 'remote' as const;
   private socket: WebSocket | null = null;
   private disposed = false;
+  private blocked = false;
   private reconnectDelay = 1000;
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private connState: ConnectionState = { status: 'connecting', online: 0 };
@@ -76,6 +82,9 @@ export class WebSocketGameStateAdapter extends LocalGameStateAdapter {
   private readonly megaListeners = new Set<MegaListener>();
   private readonly abilityListeners = new Set<AbilityBroadcastListener>();
   private readonly chatListeners = new Set<ChatListener>();
+  private readonly chatErrorListeners = new Set<ChatErrorListener>();
+  private readonly blockedListeners = new Set<BlockedListener>();
+  private readonly formationListeners = new Set<FormationListener>();
   private readonly remoteProvinceListeners = new Set<(ev: ProvinceConqueredEvent) => void>();
 
   constructor(
@@ -88,36 +97,29 @@ export class WebSocketGameStateAdapter extends LocalGameStateAdapter {
   getConnectionState(): ConnectionState { return this.connState; }
   getContributors(): Contributor[] { return this.contributors; }
 
-  subscribeStatus(listener: StatusListener): () => void {
-    this.statusListeners.add(listener);
-    listener(this.connState);
-    return () => this.statusListeners.delete(listener);
-  }
-
-  subscribeMega(listener: MegaListener): () => void {
-    this.megaListeners.add(listener);
-    return () => this.megaListeners.delete(listener);
-  }
-
-  subscribeAbilityBroadcast(listener: AbilityBroadcastListener): () => void {
-    this.abilityListeners.add(listener);
-    return () => this.abilityListeners.delete(listener);
-  }
-
-  subscribeChat(listener: ChatListener): () => void {
-    this.chatListeners.add(listener);
-    return () => this.chatListeners.delete(listener);
-  }
-
-  override subscribeProvinceConquered(listener: (ev: ProvinceConqueredEvent) => void): () => void {
-    this.remoteProvinceListeners.add(listener);
-    return () => this.remoteProvinceListeners.delete(listener);
+  subscribeStatus(l: StatusListener): () => void { this.statusListeners.add(l); l(this.connState); return () => this.statusListeners.delete(l); }
+  subscribeMega(l: MegaListener): () => void { this.megaListeners.add(l); return () => this.megaListeners.delete(l); }
+  subscribeAbilityBroadcast(l: AbilityBroadcastListener): () => void { this.abilityListeners.add(l); return () => this.abilityListeners.delete(l); }
+  subscribeChat(l: ChatListener): () => void { this.chatListeners.add(l); return () => this.chatListeners.delete(l); }
+  subscribeChatError(l: ChatErrorListener): () => void { this.chatErrorListeners.add(l); return () => this.chatErrorListeners.delete(l); }
+  subscribeBlocked(l: BlockedListener): () => void { this.blockedListeners.add(l); return () => this.blockedListeners.delete(l); }
+  subscribeFormations(l: FormationListener): () => void { this.formationListeners.add(l); return () => this.formationListeners.delete(l); }
+  override subscribeProvinceConquered(l: (ev: ProvinceConqueredEvent) => void): () => void {
+    this.remoteProvinceListeners.add(l);
+    return () => this.remoteProvinceListeners.delete(l);
   }
 
   sendRaw(payload: object): void {
-    if (this.socket?.readyState === WebSocket.OPEN) {
-      this.socket.send(JSON.stringify(payload));
-    }
+    if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(payload));
+  }
+
+  sendAuth(): void {
+    const auth = authStore.get();
+    this.sendRaw({ t: 'auth', token: auth.token, guestName: auth.guestName });
+  }
+
+  sendFormEmpire(countryId: number, formableId: string): void {
+    this.sendRaw({ t: 'form_empire', countryId, formableId });
   }
 
   sendBomb(target: number, tiles: number[], factionId: FactionId): void {
@@ -135,9 +137,9 @@ export class WebSocketGameStateAdapter extends LocalGameStateAdapter {
     if (c > 0) this.sendRaw({ t: 'ability_spear', tiles, c });
   }
 
-  sendChat(text: string, name: string, factionId: FactionId): void {
+  sendChat(text: string, factionId: FactionId): void {
     const c = countryIdOf(factionId);
-    if (c > 0 && text.trim()) this.sendRaw({ t: 'chat_send', text: text.trim().slice(0, 200), name, countryId: c });
+    if (c > 0 && text.trim()) this.sendRaw({ t: 'chat_send', text: text.trim().slice(0, 200), countryId: c });
   }
 
   private setConnState(patch: Partial<ConnectionState>): void {
@@ -147,6 +149,7 @@ export class WebSocketGameStateAdapter extends LocalGameStateAdapter {
 
   override async connect(): Promise<void> {
     this.disposed = false;
+    this.blocked = false;
     this.openSocket();
   }
 
@@ -177,7 +180,7 @@ export class WebSocketGameStateAdapter extends LocalGameStateAdapter {
   }
 
   private openSocket(): void {
-    if (this.disposed) return;
+    if (this.disposed || this.blocked) return;
     clearTimeout(this.reconnectTimer);
     this.setConnState({ status: this.connState.online === 0 ? 'connecting' : 'reconnecting' });
 
@@ -188,10 +191,16 @@ export class WebSocketGameStateAdapter extends LocalGameStateAdapter {
       if (this.disposed) { ws.close(); return; }
       this.reconnectDelay = 1000;
       this.setConnState({ status: 'live' });
+      this.sendAuth();
     };
     ws.onmessage = (event) => this.handleMessage(String(event.data));
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       if (this.disposed) return;
+      if (ev.code === 4002 || ev.code === 4003) {
+        this.blocked = true;
+        this.setConnState({ status: 'offline', online: 0 });
+        return;
+      }
       this.setConnState({ status: 'reconnecting' });
       this.scheduleReconnect();
     };
@@ -199,7 +208,7 @@ export class WebSocketGameStateAdapter extends LocalGameStateAdapter {
   }
 
   private scheduleReconnect(): void {
-    if (this.disposed) return;
+    if (this.disposed || this.blocked) return;
     clearTimeout(this.reconnectTimer);
     const delay = this.reconnectDelay;
     this.reconnectDelay = Math.min(this.reconnectDelay * 1.8, 8000);
@@ -211,11 +220,18 @@ export class WebSocketGameStateAdapter extends LocalGameStateAdapter {
     try { msg = JSON.parse(raw); } catch { return; }
 
     const t = msg.t as string;
-    if (t === 'snapshot' && typeof msg.ownersRle === 'string') {
+    if (t === 'blocked') {
+      this.blocked = true;
+      const code = String(msg.code ?? 'blocked');
+      const message = String(msg.message ?? 'Connection blocked by server.');
+      this.blockedListeners.forEach((l) => l(code, message));
+      this.setConnState({ status: 'offline', online: 0 });
+    } else if (t === 'snapshot' && typeof msg.ownersRle === 'string') {
       const owners = decodeUint16Rle(msg.ownersRle, this.land.cells.length);
       const shieldsU16 = typeof msg.shieldsRle === 'string' ? decodeUint16Rle(msg.shieldsRle, this.land.cells.length) : null;
-      if (owners) {
-        this.loadOwners(owners, shieldsU16 ? Uint8Array.from(shieldsU16) : undefined);
+      if (owners) this.loadOwners(owners, shieldsU16 ? Uint8Array.from(shieldsU16) : undefined);
+      if (msg.activeFormations && typeof msg.activeFormations === 'object') {
+        this.formationListeners.forEach((l) => l({ type: 'snapshot', formations: msg.activeFormations as Record<number, ActiveFormation> }));
       }
       if (Array.isArray(msg.contributors)) this.contributors = msg.contributors as Contributor[];
       if (typeof msg.online === 'number') this.setConnState({ status: 'live', online: msg.online });
@@ -226,11 +242,15 @@ export class WebSocketGameStateAdapter extends LocalGameStateAdapter {
       this.shields[msg.i] = Math.max(0, Math.min(8, msg.shields as number));
       this.emitShields();
       this.abilityListeners.forEach((l) => l({ type: 'shield_hit', tile: msg.i as number, countryId: (msg.c as number) ?? 0 }));
+    } else if (t === 'shield_spawn' && Array.isArray(msg.updates)) {
+      for (const [idx, val] of msg.updates as [number, number][]) {
+        if (idx >= 0 && idx < this.shields.length) this.shields[idx] = Math.max(0, Math.min(8, val));
+      }
+      this.emitShields();
     } else if (t === 'ability_bomb') {
       const claimed = (msg.claimed as number[]) ?? [];
       const shieldHits = (msg.shieldHits as [number, number][]) ?? [];
       const c = msg.c as number;
-      const target = msg.target as number;
       if (shieldHits.length) {
         for (const [idx, rem] of shieldHits) this.shields[idx] = Math.max(0, Math.min(8, rem));
         this.emitShields();
@@ -241,7 +261,7 @@ export class WebSocketGameStateAdapter extends LocalGameStateAdapter {
         if (ev) events.push(ev);
       }
       if (events.length) this.emit(events);
-      this.abilityListeners.forEach((l) => l({ type: 'bomb', target, claimed, shieldHits, countryId: c }));
+      this.abilityListeners.forEach((l) => l({ type: 'bomb', target: msg.target as number, claimed, shieldHits, countryId: c }));
     } else if (t === 'ability_shield' && typeof msg.i === 'number' && typeof msg.shields === 'number') {
       this.shields[msg.i] = Math.max(0, Math.min(8, msg.shields as number));
       this.emitShields();
@@ -261,18 +281,33 @@ export class WebSocketGameStateAdapter extends LocalGameStateAdapter {
       }
       if (events.length) this.emit(events);
       this.abilityListeners.forEach((l) => l({ type: 'spear', claimed, shieldHits, countryId: c }));
+    } else if (t === 'formation_formed') {
+      const formation: ActiveFormation = {
+        formableId: String(msg.formableId),
+        name: String(msg.name),
+        color: String(msg.color),
+        atlasIndex: Number(msg.atlasIndex),
+        formedAt: Number(msg.formedAt ?? Date.now()),
+        controlledKeys: Array.isArray(msg.controlledKeys) ? (msg.controlledKeys as string[]) : [],
+      };
+      this.formationListeners.forEach((l) => l({ type: 'formed', countryId: Number(msg.countryId), formation, byName: String(msg.byName ?? 'Commander') }));
+    } else if (t === 'formation_collapsed') {
+      this.formationListeners.forEach((l) => l({
+        type: 'collapsed',
+        countryId: Number(msg.countryId),
+        formableId: String(msg.formableId),
+        empireName: String(msg.empireName),
+        originalName: String(msg.originalName),
+        cooldownUntil: Number(msg.cooldownUntil ?? Date.now() + 60_000),
+      }));
+    } else if (t === 'formation_error') {
+      this.formationListeners.forEach((l) => l({ type: 'error', message: String(msg.message ?? 'Cannot form empire.') }));
     } else if (t === 'province_conquered') {
       const tiles = (msg.tiles as number[]) ?? [];
       const c = msg.c as number;
       this.grantProvinceShields(tiles, c);
       this.remoteProvinceListeners.forEach((l) =>
-        l({
-          provinceId: msg.provId as number,
-          provinceName: msg.name as string,
-          countryId: c,
-          bonusTokens: (msg.bonusTokens as number) ?? 20,
-          tiles,
-        }),
+        l({ provinceId: msg.provId as number, provinceName: msg.name as string, countryId: c, bonusTokens: (msg.bonusTokens as number) ?? 20, tiles }),
       );
     } else if (t === 'chat_history' && Array.isArray(msg.messages)) {
       this.chatListeners.forEach((l) => l(msg.messages as ChatMessage[], true));
@@ -285,6 +320,8 @@ export class WebSocketGameStateAdapter extends LocalGameStateAdapter {
         at: Number(msg.at ?? Date.now()),
       };
       this.chatListeners.forEach((l) => l([cm], false));
+    } else if (t === 'chat_error') {
+      this.chatErrorListeners.forEach((l) => l(String(msg.message ?? 'Chat unavailable.')));
     } else if (t === 'presence') {
       if (Array.isArray(msg.contributors)) this.contributors = msg.contributors as Contributor[];
       if (typeof msg.online === 'number') this.setConnState({ online: msg.online });

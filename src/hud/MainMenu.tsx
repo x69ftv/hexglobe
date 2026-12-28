@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { sound } from '../audio/soundEngine';
+import { authStore } from '../game/auth';
 import { factionById } from '../game/factions';
 import type { GameController } from '../game/GameController';
 import { profileStore, sessionStore } from '../game/profile';
@@ -8,6 +9,7 @@ import { defaultStatusUrl } from '../game/WebSocketGameStateAdapter';
 import { useStore } from '../lib/store';
 import { CountryFlag } from './CountryFlag';
 import { IconArrowLeft, IconGlobe, IconPlay, IconSettings, IconTrash } from './icons';
+import { PicAccount } from './PictureIcons';
 
 type MenuView = 'root' | 'slots' | 'newgame';
 
@@ -29,6 +31,7 @@ function formatTime(ts: number): string {
 
 export function MainMenu({ game }: { game: GameController }) {
   const factionId = useStore(profileStore, (s) => s.factionId);
+  const auth = useStore(authStore, (s) => s);
   const country = factionById(factionId);
   const [view, setView] = useState<MenuView>('root');
   const [slots, setSlots] = useState<(SaveSlotMeta | null)[]>(() => listSaveSlots());
@@ -129,7 +132,28 @@ export function MainMenu({ game }: { game: GameController }) {
                 </span>
               </button>
 
-              <div className="mt-1 grid grid-cols-2 gap-2">
+              <button
+                onClick={() => {
+                  sound.tick();
+                  sessionStore.set({ accountOpen: true });
+                }}
+                className="flex w-full items-center justify-between rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-2 text-left transition-colors hover:bg-white/[0.09]"
+              >
+                <div className="flex items-center gap-2.5">
+                  <PicAccount size={22} loggedIn={!auth.isGuest} />
+                  <div>
+                    <div className="text-[12.5px] font-semibold text-white">{auth.username}</div>
+                    <div className="text-[10px] text-white/45">
+                      {auth.isGuest ? 'Guest (40 troop cap · chat locked)' : 'Signed in · Chat & full troop limit'}
+                    </div>
+                  </div>
+                </div>
+                <span className="text-[11px] font-semibold text-amber-300">
+                  {auth.isGuest ? 'Sign Up' : 'Account'}
+                </span>
+              </button>
+
+              <div className="mt-0.5 grid grid-cols-2 gap-2">
                 <button
                   onClick={() => {
                     sound.tick();

@@ -2,13 +2,13 @@ import { useEffect, useRef } from 'react';
 import { sound } from '../audio/soundEngine';
 import { hexToRgb } from '../lib/color';
 import { themeById } from '../game/cosmetics';
-import { factionRgb, factionRgbByCountryId } from '../game/factions';
+import { factionRgb, getDisplayCountry } from '../game/factions';
 import type { GameController } from '../game/GameController';
 import { profileStore, sessionStore } from '../game/profile';
-import { settingsStore } from '../game/settings';
+import { getEffectiveDeviceTier, settingsStore } from '../game/settings';
 import { GlobeRenderer } from '../globe/GlobeRenderer';
 
-/** Mounts the single persistent 2x-scale WebGL renderer and wires it to the game layer. */
+/** Mounts the persistent 2.5x-scale WebGL renderer wired to GameController, Shields, Quiz Beacon & Formables. */
 export function GlobeView({ game }: { game: GameController }) {
   const ref = useRef<HTMLDivElement>(null);
 
@@ -17,7 +17,11 @@ export function GlobeView({ game }: { game: GameController }) {
     if (!el) return;
     const globe = new GlobeRenderer(el, {
       land: game.land,
-      countryColor: factionRgbByCountryId,
+      initialTier: getEffectiveDeviceTier(settingsStore.get()),
+      countryAppearance: (cid) => {
+        const disp = getDisplayCountry(cid, sessionStore.get().activeFormations);
+        return { rgb: disp.rgb, atlasIndex: disp.atlasIndex };
+      },
       onTap: (tile) => {
         const res = game.handleTap(tile);
         if (res && !res.hitShield && !res.bombUsed && !res.shieldUsed) {
@@ -29,6 +33,11 @@ export function GlobeView({ game }: { game: GameController }) {
         game.updateHoverPreview(tile);
       },
       onRightClick: () => game.cancelArmedAbility(),
+      onQuizBeaconClick: () => {
+        const s = sessionStore.get();
+        if (s.soloQuiz?.phase === 'ready') game.quizzes.openSoloQuiz();
+        else if (s.megaQuiz?.phase === 'countdown') game.quizzes.joinMegaQuiz();
+      },
       onZoom: (zoomDist) => sessionStore.set({ zoomDist }),
       onFps: (fps) => {
         if (settingsStore.get().showFps) sessionStore.set({ fps });
@@ -41,6 +50,7 @@ export function GlobeView({ game }: { game: GameController }) {
       spawnBombShockwave: (tile, color) => globe.spawnBombShockwave(tile, color),
       spawnSpark: (tile) => globe.spawnSpark(tile),
       setPreview: (tiles, mode) => globe.setPreviewTiles(tiles, mode),
+      refreshCountry: (cid) => globe.refreshCountryAppearance(cid),
     });
 
     globe.applySnapshot((i) => game.adapter.countryIdOfTile(i));
@@ -55,7 +65,8 @@ export function GlobeView({ game }: { game: GameController }) {
     });
     const unsubAbilityFx = game.subscribeAbilityFx((ev) => {
       if (ev.type === 'bomb' && ev.target !== undefined) {
-        globe.spawnBombShockwave(ev.target, factionRgbByCountryId(ev.countryId));
+        const disp = getDisplayCountry(ev.countryId, sessionStore.get().activeFormations);
+        globe.spawnBombShockwave(ev.target, disp.rgb);
         sound.boom();
       } else if (ev.type === 'shield') {
         sound.shieldPulse();
@@ -67,9 +78,12 @@ export function GlobeView({ game }: { game: GameController }) {
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (sessionStore.get().armedAbility) game.cancelArmedAbility();
-        else if (sessionStore.get().leaderboardExpanded) sessionStore.set({ leaderboardExpanded: false });
-        else if (sessionStore.get().chatOpen) game.toggleChat();
+        const s = sessionStore.get();
+        if (s.armedAbility) game.cancelArmedAbility();
+        else if (s.formationsOpen) sessionStore.set({ formationsOpen: false });
+        else if (s.accountOpen) sessionStore.set({ accountOpen: false });
+        else if (s.leaderboardExpanded) sessionStore.set({ leaderboardExpanded: false });
+        else if (s.chatOpen) game.toggleChat();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -103,9 +117,10 @@ export function GlobeView({ game }: { game: GameController }) {
 
     let lastFlySeq = sessionStore.get().flyTarget?.seq ?? 0;
     let lastInteractive: boolean | null = null;
+    let lastQuizBeaconKey = '';
     const applySession = () => {
       const s = sessionStore.get();
-      const interactive = s.mode !== 'menu' && !s.pauseOpen && !s.settingsOpen && !s.pickerOpen;
+      const interactive = s.mode !== 'menu' && !s.pauseOpen && !s.settingsOpen && !s.pickerOpen && !s.formationsOpen && !s.accountOpen;
       if (interactive !== lastInteractive) {
         lastInteractive = interactive;
         globe.setInteractive(interactive);
@@ -113,6 +128,16 @@ export function GlobeView({ game }: { game: GameController }) {
       if (s.flyTarget && s.flyTarget.seq !== lastFlySeq) {
         lastFlySeq = s.flyTarget.seq;
         globe.flyTo(s.flyTarget.lat, s.flyTarget.lng, s.flyTarget.distance);
+      }
+      const qp = s.megaQuiz?.phase === 'countdown'
+        ? s.megaQuiz.province
+        : s.soloQuiz?.phase === 'ready'
+          ? s.soloQuiz.province
+          : null;
+      const bKey = qp ? `${qp.id}:${qp.name}` : '';
+      if (bKey !== lastQuizBeaconKey) {
+        lastQuizBeaconKey = bKey;
+        globe.setQuizBeacon(qp ? { lat: qp.lat, lng: qp.lng, label: qp.name } : null);
       }
     };
     applySession();

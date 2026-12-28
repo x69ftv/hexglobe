@@ -5,3 +5,5 @@ dist
 *.log
 server/*-snapshot.bin
 server/*-snapshot.bin.tmp
+server/data/accounts.json
+server/data/accounts.json.tmp

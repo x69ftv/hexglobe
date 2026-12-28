@@ -1,9 +1,10 @@
+import { GLOBE_RADIUS } from '../globe/geo';
 import { createStore } from '../lib/store';
 import type { BadgeId, RippleStyle, ThemeId } from './cosmetics';
 import type { AbilityId } from './abilities';
 import type { Difficulty, SaveSlotId } from './saveManager';
+import type { ActiveFormation, FactionId } from './types';
 import type { ChatMessage, ConnectionState } from './WebSocketGameStateAdapter';
-import type { FactionId } from './types';
 
 export type GameMode = 'menu' | 'singleplayer' | 'multiplayer';
 export type LeaderboardSort = 'tiles' | 'value';
@@ -59,7 +60,23 @@ export interface Toast {
   title: string;
   body: string;
   color?: string;
-  kind?: 'default' | 'province' | 'shield';
+  kind?: 'default' | 'province' | 'shield' | 'formation' | 'collapse' | 'auth';
+}
+
+export interface GlobalAlert {
+  id: number;
+  kind: 'formation' | 'collapse';
+  title: string;
+  subtitle: string;
+  formableId?: string;
+  color: string;
+}
+
+export interface QuizProvinceTarget {
+  id: number;
+  name: string;
+  lat: number;
+  lng: number;
 }
 
 export interface FlyTarget {
@@ -87,6 +104,7 @@ export interface QuizRewardItem {
 export interface SoloQuizState {
   phase: 'ready' | 'active' | 'result';
   question: QuizQuestion;
+  province?: QuizProvinceTarget | null;
   endsAt: number;
   selected: number | null;
   correct: boolean | null;
@@ -104,6 +122,7 @@ export interface MegaQuizState {
   phase: 'countdown' | 'question' | 'results';
   eventId: string;
   joined: boolean;
+  province?: QuizProvinceTarget | null;
   startsAt?: number;
   qIdx?: number;
   total: number;
@@ -127,13 +146,17 @@ export interface Session {
   aiCount: number;
   lastSavedAt: number | null;
   connection: ConnectionState;
-  // Click energy (80 base + max 40 from Click Tank = 120 cap)
+  blockedReason: string | null;
+  // Troops / clicks (guests hard-capped at 40)
   clicks: number;
   maxClicks: number;
   regenRate: number;
   underdogBoost: number;
   overchargeUntil: number;
   fillFlashSeq: number;
+  // Formables & collapse
+  activeFormations: Record<number, ActiveFormation>;
+  formationCooldowns: Record<number, number>;
   // Abilities & Chat
   armedAbility: AbilityId | null;
   cooldowns: Record<AbilityId, number>;
@@ -141,6 +164,7 @@ export interface Session {
   chatOpen: boolean;
   chatUnread: number;
   chatCooldownUntil: number;
+  chatError: string | null;
   // Quizzes
   soloQuiz: SoloQuizState | null;
   megaQuiz: MegaQuizState | null;
@@ -153,9 +177,12 @@ export interface Session {
   pickerOpen: boolean;
   pauseOpen: boolean;
   settingsOpen: boolean;
+  formationsOpen: boolean;
+  accountOpen: boolean;
   leaderboardExpanded: boolean;
   fps: number;
   toasts: Toast[];
+  globalAlert: GlobalAlert | null;
   flyTarget: FlyTarget | null;
 }
 
@@ -166,30 +193,37 @@ export const sessionStore = createStore<Session>({
   aiCount: 24,
   lastSavedAt: null,
   connection: { status: 'offline', online: 0 },
-  clicks: 80,
-  maxClicks: 80,
+  blockedReason: null,
+  clicks: 40,
+  maxClicks: 40,
   regenRate: 1.0,
   underdogBoost: 0,
   overchargeUntil: 0,
   fillFlashSeq: 0,
+  activeFormations: {},
+  formationCooldowns: {},
   armedAbility: null,
   cooldowns: { bomb: 0, fill: 0, shield: 0, spear: 0, overcharge: 0 },
   chatMessages: [],
   chatOpen: false,
   chatUnread: 0,
   chatCooldownUntil: 0,
+  chatError: null,
   soloQuiz: null,
   megaQuiz: null,
   leaderboardSort: 'tiles',
-  zoomDist: 4.3,
+  zoomDist: GLOBE_RADIUS * 2.15,
   streak: 0,
   lastTapAt: 0,
   hoverTile: -1,
   pickerOpen: false,
   pauseOpen: false,
   settingsOpen: false,
+  formationsOpen: false,
+  accountOpen: false,
   leaderboardExpanded: false,
   fps: 60,
   toasts: [],
+  globalAlert: null,
   flyTarget: null,
 });

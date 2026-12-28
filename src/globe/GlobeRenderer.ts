@@ -4,6 +4,7 @@ import { latLngToCell } from 'h3-js';
 import type { RGB } from '../lib/color';
 import { ClusterManager } from '../game/ClusterManager';
 import type { RippleStyle } from '../game/cosmetics';
+import { getTierConfig, type DeviceTier } from '../game/deviceDetect';
 import type { Settings } from '../game/settings';
 import type { ClaimEvent, LandData } from '../game/types';
 import { buildHexGeometry } from './hexGeometry';
@@ -18,28 +19,35 @@ export interface GlobeTheme {
   land: RGB;
 }
 
+export interface CountryAppearance {
+  rgb: RGB;
+  atlasIndex: number;
+}
+
 export interface GlobeOptions {
   land: LandData;
-  countryColor: (countryId: number) => RGB;
+  initialTier: DeviceTier;
+  countryAppearance: (countryId: number) => CountryAppearance;
   onTap: (tileIndex: number) => void;
   onHover: (tileIndex: number) => void;
   onRightClick?: () => void;
+  onQuizBeaconClick?: () => void;
   onZoom?: (dist: number) => void;
   onFps?: (fps: number) => void;
 }
 
 const TEX_W = 512;
 const PICK_RADIUS = GLOBE_RADIUS * 1.0018;
-const TAP_SLOP_PX = 5;
-const MAX_RIPPLES = 24;
+const TAP_SLOP_PX = 6;
 const RIPPLE_RADIUS = GLOBE_RADIUS * 1.0034;
 const COUNTRY_BORDER_RADIUS = GLOBE_RADIUS * 1.0028;
 const PROVINCE_BORDER_RADIUS = GLOBE_RADIUS * 1.0024;
+const SHIELD_ICON_RADIUS = GLOBE_RADIUS * 1.012;
+const QUIZ_BEACON_RADIUS = GLOBE_RADIUS * 1.045;
 const AUTO_ROTATE_RESUME_MS = 9000;
 const LIGHT_VIEW = new THREE.Vector3(-0.42, 0.58, 0.69).normalize();
 const Z_AXIS = new THREE.Vector3(0, 0, 1);
 
-// Minimal hairline fast-fading click pulses (160–180ms); bomb keeps its punchy shockwave.
 const RIPPLE_CFG: Record<RippleStyle | 'bomb' | 'spark', { style: number; radius: number; dur: number }> = {
   ring: { style: 0, radius: 0.015 * GLOBE_RADIUS, dur: 0.17 },
   double: { style: 1, radius: 0.018 * GLOBE_RADIUS, dur: 0.2 },
@@ -60,12 +68,235 @@ interface Ripple {
   active: boolean;
 }
 
+const SHIELD_ICON_VERT = /* glsl */ `
+attribute vec3 aAnchor;
+attribute float aLevel;
+uniform float uBaseSize;
+uniform vec3 uCamDir;
+varying vec2 vUv;
+varying float vLevel;
+varying float vVis;
+
+void main() {
+  vUv = uv;
+  vLevel = aLevel;
+  vec3 dir = normalize(aAnchor);
+  float facing = dot(dir, uCamDir);
+  vVis = smoothstep(0.05, 0.22, facing);
+  float camDist = length(cameraPosition - aAnchor);
+  float size = uBaseSize * clamp(camDist / 3.8, 0.45, 1.8) * step(0.5, aLevel) * vVis;
+  vec3 right = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
+  vec3 up = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
+  vec3 worldPos = aAnchor + (right * position.x + up * position.y) * size;
+  gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+}
+`;
+
+const SHIELD_ICON_FRAG = /* glsl */ `
+uniform sampler2D uShieldAtlas;
+varying vec2 vUv;
+varying float vLevel;
+varying float vVis;
+
+void main() {
+  if (vLevel < 0.5 || vVis < 0.05) discard;
+  float idx = clamp(floor(vLevel + 0.5) - 1.0, 0.0, 7.0);
+  vec2 atlasUv = vec2((idx + vUv.x) / 8.0, vUv.y);
+  vec4 tex = texture2D(uShieldAtlas, atlasUv);
+  if (tex.a < 0.12) discard;
+  gl_FragColor = vec4(tex.rgb, tex.a * vVis);
+}
+`;
+
+/** Builds a crisp 8-slot (1024x128) offscreen sprite atlas of illustrated metallic shields numbered 1..8. */
+function buildNumberedShieldAtlas(): THREE.CanvasTexture {
+  const w = 1024;
+  const h = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, w, h);
+
+  for (let i = 0; i < 8; i++) {
+    const level = i + 1;
+    const cx = i * 128 + 64;
+    const cy = 64;
+
+    ctx.save();
+    ctx.translate(cx, cy);
+
+    // Outer glow aura scaled by shield level
+    const aura = ctx.createRadialGradient(0, 0, 14, 0, 0, 56);
+    if (level >= 6) {
+      aura.addColorStop(0, 'rgba(251, 191, 36, 0.55)');
+      aura.addColorStop(1, 'rgba(251, 191, 36, 0)');
+    } else {
+      aura.addColorStop(0, 'rgba(56, 189, 248, 0.52)');
+      aura.addColorStop(1, 'rgba(56, 189, 248, 0)');
+    }
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(0, 0, 56, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Illustrated kite shield silhouette
+    const traceShield = (s: number) => {
+      ctx.beginPath();
+      ctx.moveTo(0, -48 * s);
+      ctx.lineTo(39 * s, -34 * s);
+      ctx.lineTo(36 * s, 8 * s);
+      ctx.quadraticCurveTo(28 * s, 35 * s, 0, 50 * s);
+      ctx.quadraticCurveTo(-28 * s, 35 * s, -36 * s, 8 * s);
+      ctx.lineTo(-39 * s, -34 * s);
+      ctx.closePath();
+    };
+
+    // Dark drop border
+    traceShield(1.06);
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.92)';
+    ctx.fill();
+
+    // Metallic gradient fill
+    traceShield(1.0);
+    const bodyGrad = ctx.createLinearGradient(-32, -44, 32, 46);
+    if (level >= 7) {
+      bodyGrad.addColorStop(0, '#fef08a');
+      bodyGrad.addColorStop(0.5, '#f59e0b');
+      bodyGrad.addColorStop(1, '#92400e');
+    } else if (level >= 4) {
+      bodyGrad.addColorStop(0, '#7dd3fc');
+      bodyGrad.addColorStop(0.45, '#0284c7');
+      bodyGrad.addColorStop(1, '#1e3a8a');
+    } else {
+      bodyGrad.addColorStop(0, '#bae6fd');
+      bodyGrad.addColorStop(0.5, '#0369a1');
+      bodyGrad.addColorStop(1, '#0f172a');
+    }
+    ctx.fillStyle = bodyGrad;
+    ctx.fill();
+
+    // Inner bevel trim
+    traceShield(0.84);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    // Center highlight sheen
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
+    ctx.beginPath();
+    ctx.moveTo(0, -40);
+    ctx.lineTo(29, -29);
+    ctx.lineTo(0, 12);
+    ctx.closePath();
+    ctx.fill();
+
+    // Bold numeric badge
+    ctx.font = '900 54px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineWidth = 9;
+    ctx.strokeStyle = 'rgba(2, 6, 23, 0.88)';
+    ctx.strokeText(String(level), 0, 3);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(String(level), 0, 3);
+
+    ctx.restore();
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/** Draws a high-contrast animated "NEW QUIZ" sign with illustrated beacon icon onto a CanvasTexture. */
+function buildQuizSignTexture(label: string): THREE.CanvasTexture {
+  const w = 512;
+  const h = 192;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, w, h);
+
+  // Glowing halo
+  const glow = ctx.createRadialGradient(256, 78, 24, 256, 78, 210);
+  glow.addColorStop(0, 'rgba(251, 191, 36, 0.55)');
+  glow.addColorStop(1, 'rgba(251, 191, 36, 0)');
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, w, h);
+
+  // Pointer triangle
+  ctx.beginPath();
+  ctx.moveTo(234, 134);
+  ctx.lineTo(278, 134);
+  ctx.lineTo(256, 178);
+  ctx.closePath();
+  ctx.fillStyle = '#f59e0b';
+  ctx.fill();
+  ctx.strokeStyle = '#fef08a';
+  ctx.lineWidth = 4;
+  ctx.stroke();
+
+  // Main banner pill
+  const x = 44, y = 26, bw = 424, bh = 114, rad = 28;
+  ctx.beginPath();
+  ctx.roundRect(x, y, bw, bh, rad);
+  const bg = ctx.createLinearGradient(x, y, x, y + bh);
+  bg.addColorStop(0, '#f59e0b');
+  bg.addColorStop(1, '#b45309');
+  ctx.fillStyle = bg;
+  ctx.fill();
+  ctx.lineWidth = 6;
+  ctx.strokeStyle = '#fef08a';
+  ctx.stroke();
+
+  // Illustrated quiz medal icon on left
+  ctx.save();
+  ctx.translate(106, 83);
+  ctx.fillStyle = '#0f172a';
+  ctx.beginPath();
+  ctx.arc(0, 0, 34, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#fef08a';
+  ctx.lineWidth = 4;
+  ctx.stroke();
+  ctx.fillStyle = '#fde047';
+  ctx.font = '900 44px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('?', 0, 2);
+  ctx.restore();
+
+  // Bold "NEW QUIZ" text
+  ctx.fillStyle = '#0f172a';
+  ctx.font = '900 46px system-ui, -apple-system, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('NEW QUIZ', 156, 70);
+
+  // Province subtitle
+  ctx.fillStyle = '#fffbeb';
+  ctx.font = '700 22px system-ui, -apple-system, sans-serif';
+  const sub = label.length > 22 ? `${label.slice(0, 21)}…` : label;
+  ctx.fillText(sub, 158, 110);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 /**
- * 2x-scale WebGL globe renderer:
- * - Single merged H3 res-4 hex mesh (1 draw call) with sleek low-profile inlaid plates
- * - Exact hex-edge Country Borders (1 draw call) & zoom-only Province Borders (1 draw call)
- * - Frame-0 color/flag flips + frame-coalesced cluster UV updates (locked 60fps rapid clicks)
- * - Hit-based Shield rim glow (0..8 layers) & lightweight 120ms non-bouncy settle
+ * 2.5x-scale WebGL globe renderer:
+ * - Single merged H3 res-4 hex mesh (1 draw call) with Kurdistan + 41 formable banners
+ * - Exact hex-edge Country & zoom-only Province borders
+ * - Single-draw-call instanced numbered shield picture icons (1..8)
+ * - Animated clickable 3D "NEW QUIZ" sign above active quiz provinces
+ * - Device-tier auto optimization (`low-mobile`, `mid-mobile`, `desktop`)
  */
 export class GlobeRenderer {
   private readonly renderer: THREE.WebGLRenderer;
@@ -78,6 +309,14 @@ export class GlobeRenderer {
   private readonly countryBorders: THREE.LineSegments;
   private readonly provinceBorders: THREE.LineSegments;
   private readonly provinceBorderMat: THREE.ShaderMaterial;
+  private readonly shieldMesh: THREE.InstancedMesh;
+  private readonly shieldMat: THREE.ShaderMaterial;
+  private readonly shieldAnchors: Float32Array;
+  private readonly shieldLevels: Float32Array;
+  private readonly shieldIconCap: number;
+  private readonly provTileLists: number[][];
+  private quizSprite: THREE.Sprite | null = null;
+  private quizBaseDir: THREE.Vector3 | null = null;
   private readonly colorData: Float32Array;
   private readonly animData: Float32Array;
   private readonly clusterData: Float32Array;
@@ -94,6 +333,7 @@ export class GlobeRenderer {
   private readonly ndc = new THREE.Vector2();
   private readonly hit = new THREE.Vector3();
   private readonly lightDir = new THREE.Vector3();
+  private readonly camDir = new THREE.Vector3();
   private readonly ripples: Ripple[] = [];
   private readonly waves: THREE.Vector4[];
   private readonly themeCurrent: Record<ThemeKey, THREE.Vector3>;
@@ -140,21 +380,37 @@ export class GlobeRenderer {
     private readonly container: HTMLElement,
     private readonly opts: GlobeOptions,
   ) {
+    const tierCfg = getTierConfig(opts.initialTier);
+    this.maxDpr = tierCfg.maxDpr;
+    this.shieldIconCap = tierCfg.shieldIconCap;
+
     const n = opts.land.cells.length;
     this.currentCountryIds = new Uint16Array(n);
 
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, this.maxDpr));
+    // Precompute province tile lists for fast shield icon aggregation.
+    this.provTileLists = Array.from({ length: opts.land.provinces.length }, () => []);
+    for (let i = 0; i < n; i++) {
+      const pi = opts.land.provinceIndices[i];
+      if (pi < this.provTileLists.length) this.provTileLists[pi].push(i);
+    }
+
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: tierCfg.antialias,
+      alpha: true,
+      powerPreference: tierCfg.tier === 'low-mobile' ? 'low-power' : 'high-performance',
+    });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.maxDpr));
     this.renderer.setClearColor(0x000000, 0);
     const canvas = this.renderer.domElement;
     canvas.style.display = 'block';
     canvas.style.width = '100%';
     canvas.style.height = '100%';
+    canvas.style.touchAction = 'none';
     canvas.style.cursor = 'grab';
     container.appendChild(canvas);
 
-    this.camera = new THREE.PerspectiveCamera(38, 1, 0.004, 400);
-    const start = latLngToVec3(28, 10, GLOBE_RADIUS * 2.15) as number[];
+    this.camera = new THREE.PerspectiveCamera(38, 1, 0.01, 600);
+    const start = latLngToVec3(32, 30, GLOBE_RADIUS * 2.15) as number[];
     this.camera.position.set(start[0], start[1], start[2]);
 
     this.controls = new OrbitControls(this.camera, canvas);
@@ -195,7 +451,7 @@ export class GlobeRenderer {
     flagTex.minFilter = THREE.LinearMipmapLinearFilter;
     flagTex.magFilter = THREE.LinearFilter;
     flagTex.generateMipmaps = true;
-    flagTex.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+    flagTex.anisotropy = tierCfg.tier === 'low-mobile' ? 1 : Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
     flagTex.colorSpace = THREE.NoColorSpace;
     flagTex.wrapS = THREE.ClampToEdgeWrapping;
     flagTex.wrapT = THREE.ClampToEdgeWrapping;
@@ -204,7 +460,7 @@ export class GlobeRenderer {
     earthTex.minFilter = THREE.LinearMipmapLinearFilter;
     earthTex.magFilter = THREE.LinearFilter;
     earthTex.generateMipmaps = true;
-    earthTex.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+    earthTex.anisotropy = tierCfg.tier === 'low-mobile' ? 1 : Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
     earthTex.colorSpace = THREE.NoColorSpace;
     earthTex.wrapS = THREE.RepeatWrapping;
     earthTex.wrapT = THREE.ClampToEdgeWrapping;
@@ -249,7 +505,7 @@ export class GlobeRenderer {
     const countryBorderMat = new THREE.ShaderMaterial({
       vertexShader: S.BORDER_VERT,
       fragmentShader: S.BORDER_FRAG,
-      uniforms: { uColor: { value: new THREE.Color(0xf1f5f9) }, uOpacity: { value: 0.52 } },
+      uniforms: { uColor: { value: new THREE.Color(0xf1f5f9) }, uOpacity: { value: 0.54 } },
       transparent: true,
       depthWrite: false,
     });
@@ -271,7 +527,31 @@ export class GlobeRenderer {
     this.provinceBorders.renderOrder = 1;
     this.scene.add(this.provinceBorders);
 
-    const oceanGeo = new THREE.SphereGeometry(GLOBE_RADIUS, 160, 120);
+    // Single-draw-call batched numbered shield picture icons (1..8) above shielded provinces.
+    const shieldAtlasTex = buildNumberedShieldAtlas();
+    const shieldGeo = new THREE.PlaneGeometry(1, 1);
+    this.shieldAnchors = new Float32Array(this.shieldIconCap * 3);
+    this.shieldLevels = new Float32Array(this.shieldIconCap);
+    shieldGeo.setAttribute('aAnchor', new THREE.InstancedBufferAttribute(this.shieldAnchors, 3));
+    shieldGeo.setAttribute('aLevel', new THREE.InstancedBufferAttribute(this.shieldLevels, 1));
+    this.shieldMat = new THREE.ShaderMaterial({
+      vertexShader: SHIELD_ICON_VERT,
+      fragmentShader: SHIELD_ICON_FRAG,
+      uniforms: {
+        uShieldAtlas: { value: shieldAtlasTex },
+        uBaseSize: { value: 0.042 * GLOBE_RADIUS },
+        uCamDir: { value: this.camDir },
+      },
+      transparent: true,
+      depthWrite: false,
+    });
+    this.shieldMesh = new THREE.InstancedMesh(shieldGeo, this.shieldMat, this.shieldIconCap);
+    this.shieldMesh.frustumCulled = false;
+    this.shieldMesh.count = 0;
+    this.shieldMesh.renderOrder = 4;
+    this.scene.add(this.shieldMesh);
+
+    const oceanGeo = new THREE.SphereGeometry(GLOBE_RADIUS, tierCfg.oceanSegsW, tierCfg.oceanSegsH);
     this.oceanMat = new THREE.ShaderMaterial({
       vertexShader: S.OCEAN_VERT,
       fragmentShader: S.OCEAN_FRAG,
@@ -287,7 +567,7 @@ export class GlobeRenderer {
     });
     this.scene.add(new THREE.Mesh(oceanGeo, this.oceanMat));
 
-    const atmoGeo = new THREE.SphereGeometry(GLOBE_RADIUS * 1.18, 96, 64);
+    const atmoGeo = new THREE.SphereGeometry(GLOBE_RADIUS * 1.18, tierCfg.atmoSegsW, tierCfg.atmoSegsH);
     this.atmoMat = new THREE.ShaderMaterial({
       vertexShader: S.ATMO_VERT,
       fragmentShader: S.ATMO_FRAG,
@@ -306,11 +586,11 @@ export class GlobeRenderer {
     this.scene.add(atmo);
 
     const starGeo = new THREE.BufferGeometry();
-    const sp = new Float32Array(1800 * 3);
-    for (let i = 0; i < 1800; i++) {
+    const sp = new Float32Array(tierCfg.starCount * 3);
+    for (let i = 0; i < tierCfg.starCount; i++) {
       const u = Math.random() * 2 - 1;
       const th = Math.random() * Math.PI * 2;
-      const r = 120 + Math.random() * 80;
+      const r = 220 + Math.random() * 140;
       const s = Math.sqrt(1 - u * u);
       sp.set([s * Math.cos(th) * r, u * r, s * Math.sin(th) * r], i * 3);
     }
@@ -328,7 +608,7 @@ export class GlobeRenderer {
       blending: THREE.AdditiveBlending,
       side: THREE.DoubleSide,
     });
-    for (let i = 0; i < MAX_RIPPLES; i++) {
+    for (let i = 0; i < tierCfg.maxRipples; i++) {
       const mat = rippleBase.clone();
       const mesh = new THREE.Mesh(rippleGeo, mat);
       mesh.visible = false;
@@ -340,6 +620,7 @@ export class GlobeRenderer {
 
     this.disposables.push(
       hex.geometry, this.tileMat, countryBorderGeo, countryBorderMat, provBorderGeo, this.provinceBorderMat,
+      shieldGeo, this.shieldMat, shieldAtlasTex,
       oceanGeo, this.oceanMat, atmoGeo, this.atmoMat, starGeo, starMat, rippleGeo, rippleBase,
       flagTex, earthTex, this.colorTex, this.animTex, this.centerTex, this.clusterTex,
     );
@@ -374,7 +655,17 @@ export class GlobeRenderer {
     this.clusterDirty = true;
   }
 
-  /** Frame-0 instant color/flag flip; queues cluster UV recalculation once per rAF. */
+  /** Instantly refreshes flag + dominant color for all tiles owned by a country (e.g. formation/collapse). */
+  refreshCountryAppearance(countryId: number): void {
+    const n = this.opts.land.cells.length;
+    for (let i = 0; i < n; i++) {
+      if (this.currentCountryIds[i] === countryId) {
+        this.writeColor(i, countryId);
+      }
+    }
+    this.texDirty = true;
+  }
+
   applyClaims(events: ClaimEvent[]): void {
     const t = this.now();
     for (let k = 0; k < events.length; k++) {
@@ -393,11 +684,71 @@ export class GlobeRenderer {
     this.texDirty = true;
   }
 
-  /** Uploads hit-based shield counts (0..8) directly to the GPU DataTexture. */
+  /** Updates both shader rim glow AND single-draw-call instanced numbered shield icons. */
   syncShields(shields: Uint8Array): void {
     const n = Math.min(this.opts.land.cells.length, shields.length);
     for (let i = 0; i < n; i++) this.animData[i * 4 + 2] = shields[i];
     this.texDirty = true;
+
+    // Aggregate max shield per province (sorted highest first so strongest shields show under cap).
+    const candidates: { tile: number; level: number }[] = [];
+    for (let p = 0; p < this.provTileLists.length; p++) {
+      const tiles = this.provTileLists[p];
+      let bestLevel = 0;
+      let bestTile = -1;
+      for (let k = 0; k < tiles.length; k++) {
+        const idx = tiles[k];
+        const s = shields[idx];
+        if (s > bestLevel) {
+          bestLevel = s;
+          bestTile = idx;
+        }
+      }
+      if (bestLevel > 0 && bestTile >= 0) {
+        candidates.push({ tile: bestTile, level: bestLevel });
+      }
+    }
+    if (candidates.length > this.shieldIconCap) {
+      candidates.sort((a, b) => b.level - a.level);
+      candidates.length = this.shieldIconCap;
+    }
+
+    const identity = new THREE.Matrix4();
+    const count = candidates.length;
+    for (let i = 0; i < count; i++) {
+      const { tile, level } = candidates[i];
+      this.shieldAnchors[i * 3] = this.centers[tile * 3] * SHIELD_ICON_RADIUS;
+      this.shieldAnchors[i * 3 + 1] = this.centers[tile * 3 + 1] * SHIELD_ICON_RADIUS;
+      this.shieldAnchors[i * 3 + 2] = this.centers[tile * 3 + 2] * SHIELD_ICON_RADIUS;
+      this.shieldLevels[i] = level;
+      this.shieldMesh.setMatrixAt(i, identity);
+    }
+    this.shieldMesh.count = count;
+    (this.shieldMesh.geometry.getAttribute('aAnchor') as THREE.InstancedBufferAttribute).needsUpdate = true;
+    (this.shieldMesh.geometry.getAttribute('aLevel') as THREE.InstancedBufferAttribute).needsUpdate = true;
+    this.shieldMesh.instanceMatrix.needsUpdate = true;
+  }
+
+  /** Shows or hides the animated 3D "NEW QUIZ" sign above a target province. */
+  setQuizBeacon(target: { lat: number; lng: number; label: string } | null): void {
+    if (this.quizSprite) {
+      this.scene.remove(this.quizSprite);
+      this.quizSprite.material.map?.dispose();
+      this.quizSprite.material.dispose();
+      this.quizSprite = null;
+      this.quizBaseDir = null;
+    }
+    if (!target) return;
+    const tex = buildQuizSignTexture(target.label);
+    const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, depthWrite: false });
+    const sprite = new THREE.Sprite(mat);
+    const dir = latLngToVec3(target.lat, target.lng, 1) as number[];
+    this.quizBaseDir = new THREE.Vector3(dir[0], dir[1], dir[2]).normalize();
+    sprite.position.copy(this.quizBaseDir).multiplyScalar(QUIZ_BEACON_RADIUS);
+    sprite.scale.set(0.24 * GLOBE_RADIUS, 0.09 * GLOBE_RADIUS, 1);
+    sprite.renderOrder = 10;
+    this.scene.add(sprite);
+    this.quizSprite = sprite;
   }
 
   setPreviewTiles(tiles: number[], mode: 0 | 1 | 2 | 3): void {
@@ -438,9 +789,7 @@ export class GlobeRenderer {
     }
   }
 
-  spawnSpark(tileIndex: number): void {
-    this.spawnRipple(tileIndex, [0.3, 0.88, 1.0], 'spark');
-  }
+  spawnSpark(tileIndex: number): void { this.spawnRipple(tileIndex, [0.3, 0.88, 1.0], 'spark'); }
 
   spawnBombShockwave(tileIndex: number, color: RGB): void {
     this.spawnRipple(tileIndex, color, 'bomb');
@@ -471,7 +820,7 @@ export class GlobeRenderer {
   applySettings(s: Settings): void {
     if (this.maxDpr !== s.maxDpr) {
       this.maxDpr = s.maxDpr;
-      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, s.maxDpr));
+      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, s.maxDpr));
       this.resize();
     }
     this.animationsEnabled = s.animationsEnabled && !s.reducedMotion;
@@ -498,6 +847,7 @@ export class GlobeRenderer {
     cancelAnimationFrame(this.raf);
     clearTimeout(this.idleTimer);
     this.resizeObserver.disconnect();
+    this.setQuizBeacon(null);
     const canvas = this.renderer.domElement;
     canvas.removeEventListener('pointerdown', this.onPointerDown);
     canvas.removeEventListener('pointermove', this.onPointerMove);
@@ -541,13 +891,13 @@ export class GlobeRenderer {
     const dist = this.camera.position.length();
     this.controls.rotateSpeed = THREE.MathUtils.clamp(((dist - GLOBE_RADIUS) / GLOBE_RADIUS) * 0.24, 0.006, 0.65);
     this.controls.update(dt);
+    this.camDir.copy(this.camera.position).normalize();
 
     if (nowMs - this.lastZoomReport > 120) {
       this.lastZoomReport = nowMs;
       this.opts.onZoom?.(dist);
     }
 
-    // Bomb micro-shake.
     const shakeDt = t - this.shake.start;
     if (shakeDt >= 0 && shakeDt < this.shake.dur) {
       const amp = this.shake.intensity * Math.pow(1 - shakeDt / this.shake.dur, 2);
@@ -556,20 +906,30 @@ export class GlobeRenderer {
       this.camera.position.z += (Math.random() * 2 - 1) * amp;
     }
 
-    // Zero-lag 60ms hover lift.
+    // Animate glowing "NEW QUIZ" sign above quiz province.
+    if (this.quizSprite && this.quizBaseDir) {
+      const facing = this.quizBaseDir.dot(this.camDir);
+      this.quizSprite.visible = facing > -0.15;
+      if (this.quizSprite.visible) {
+        const bob = Math.sin(t * 3.4) * 0.008 * GLOBE_RADIUS;
+        const pulse = 1 + Math.sin(t * 5.0) * 0.06;
+        const sc = Math.max(0.55, Math.min(1.5, dist / (GLOBE_RADIUS * 1.9))) * pulse;
+        this.quizSprite.position.copy(this.quizBaseDir).multiplyScalar(QUIZ_BEACON_RADIUS + bob);
+        this.quizSprite.scale.set(0.24 * GLOBE_RADIUS * sc, 0.09 * GLOBE_RADIUS * sc, 1);
+      }
+    }
+
     this.hoverSmooth += ((this.hoverIndex >= 0 ? 1 : 0) - this.hoverSmooth) * (1 - Math.exp(-dt * 45));
     this.tileMat.uniforms.uHoverSmooth.value = this.hoverSmooth;
 
-    // Flag unification blend.
     let zoomBlend = 0;
     if (this.unificationMode === 'unified') zoomBlend = 1;
     else if (this.unificationMode === 'per-tile') zoomBlend = 0;
     else zoomBlend = THREE.MathUtils.smoothstep(dist, GLOBE_RADIUS * 1.38, GLOBE_RADIUS * 2.05);
     this.tileMat.uniforms.uZoomBlend.value = zoomBlend;
 
-    // Zoom-only Province Borders (completely hidden when zoomed out, crisp fade when zoomed in).
     if (this.bordersEnabled) {
-      const provOp = (1.0 - THREE.MathUtils.smoothstep(dist, GLOBE_RADIUS * 1.24, GLOBE_RADIUS * 1.82)) * 0.42;
+      const provOp = (1.0 - THREE.MathUtils.smoothstep(dist, GLOBE_RADIUS * 1.24, GLOBE_RADIUS * 1.88)) * 0.42;
       this.provinceBorderMat.uniforms.uOpacity.value = provOp;
       this.provinceBorders.visible = provOp > 0.005;
     }
@@ -580,7 +940,6 @@ export class GlobeRenderer {
       this.setHover(this.pick(this.pointerPos.x, this.pointerPos.y));
     }
 
-    // Coalesce all cluster UV updates to at most ONCE per animation frame (zero rapid-click stutter).
     if (this.pendingClusters.length > 0) {
       const getOwner = (i: number) => this.currentCountryIds[i];
       for (let k = 0; k < this.pendingClusters.length; k++) {
@@ -618,6 +977,14 @@ export class GlobeRenderer {
     this.oceanMat.uniforms.uTime.value = t;
     this.renderer.render(this.scene, this.camera);
   };
+
+  private pickQuizSprite(clientX: number, clientY: number): boolean {
+    if (!this.quizSprite || !this.quizSprite.visible) return false;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.ndc.set(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
+    this.raycaster.setFromCamera(this.ndc, this.camera);
+    return this.raycaster.intersectObject(this.quizSprite, false).length > 0;
+  }
 
   private pick(clientX: number, clientY: number): number {
     const rect = this.renderer.domElement.getBoundingClientRect();
@@ -672,8 +1039,12 @@ export class GlobeRenderer {
     if (d && e.pointerId === d.id) {
       this.down = null;
       if (this.interactive && !this.dragged && Math.hypot(e.clientX - d.x, e.clientY - d.y) < TAP_SLOP_PX) {
-        const i = this.pick(e.clientX, e.clientY);
-        if (i >= 0) this.opts.onTap(i);
+        if (this.pickQuizSprite(e.clientX, e.clientY)) {
+          this.opts.onQuizBeaconClick?.();
+        } else {
+          const i = this.pick(e.clientX, e.clientY);
+          if (i >= 0) this.opts.onTap(i);
+        }
       }
       this.renderer.domElement.style.cursor = this.hoverIndex >= 0 ? 'pointer' : 'grab';
     }
@@ -707,10 +1078,15 @@ export class GlobeRenderer {
   private writeColor(i: number, countryId: number): void {
     const o = i * 4;
     if (countryId > 0) {
-      const rgb = this.opts.countryColor(countryId);
-      this.colorData[o] = rgb[0]; this.colorData[o + 1] = rgb[1]; this.colorData[o + 2] = rgb[2];
-      this.colorData[o + 3] = countryId;
-    } else this.colorData[o + 3] = 0;
+      const app = this.opts.countryAppearance(countryId);
+      this.colorData[o] = app.rgb[0];
+      this.colorData[o + 1] = app.rgb[1];
+      this.colorData[o + 2] = app.rgb[2];
+      // a = atlasIndex + 1 (0 = unclaimed, 1..N+41 = countries & formed empires)
+      this.colorData[o + 3] = app.atlasIndex + 1;
+    } else {
+      this.colorData[o + 3] = 0;
+    }
   }
 
   private resize(): void {

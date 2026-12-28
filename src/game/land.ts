@@ -1,5 +1,5 @@
 import { initFactions } from './factions';
-import type { AtlasMeta, Country, LandData, Province } from './types';
+import type { AtlasMeta, Country, FormableAtlasEntry, LandData, Province } from './types';
 
 interface LandFile {
   version: number;
@@ -29,9 +29,10 @@ interface AtlasFile {
   rows: number;
   cellW: number;
   cellH: number;
+  formables?: FormableAtlasEntry[];
 }
 
-/** Loads the precomputed res-4 land grid, provinces, land values, flag registry, and exact hex borders. */
+/** Loads the precomputed res-4 land grid (250 ISO + Kurdistan), high-density provinces, land values, flag atlas, and exact hex borders. */
 export async function loadLand(base = `${import.meta.env.BASE_URL}data/`): Promise<LandData> {
   const [landRes, bordersRes, atlasRes] = await Promise.all([
     fetch(`${base}land-hexes.json`),
@@ -73,6 +74,10 @@ export async function loadLand(base = `${import.meta.env.BASE_URL}data/`): Promi
     cellH: atlasJson.cellH,
   };
 
+  const formables = atlasJson.formables ?? [];
+  const formableAtlasMap = new Map<string, FormableAtlasEntry>();
+  for (const fm of formables) formableAtlasMap.set(fm.id, fm);
+
   return {
     res: json.res,
     cells: json.cells,
@@ -86,6 +91,8 @@ export async function loadLand(base = `${import.meta.env.BASE_URL}data/`): Promi
     borderSegments: new Float32Array(bordersJson.countrySegments ?? []),
     provinceBorderSegments: new Float32Array(bordersJson.provinceSegments ?? []),
     atlasMeta,
+    formables,
+    formableAtlasMap,
     index,
   };
 }

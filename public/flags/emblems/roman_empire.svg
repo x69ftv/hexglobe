@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 480">
+  <rect width="640" height="480" fill="#991b1b"/>
+       <rect y="0" width="640" height="82" fill="#7f1d1d"/>
+       <rect y="398" width="640" height="82" fill="#7f1d1d"/>
+       <rect y="78" width="640" height="10" fill="#facc15"/>
+       <rect y="392" width="640" height="10" fill="#facc15"/>
+  <rect x="14" y="14" width="612" height="452" fill="none" stroke="#facc15" stroke-width="6" opacity="0.35"/>
+  <g transform="translate(320 240)">
+        <path fill="none" stroke="#facc15" stroke-width="16" stroke-linecap="round" d="M-86 64C-126-10-96-96-30-108M86 64C126-10 96-96 30-108"/>
+        <text x="0" y="20" text-anchor="middle" font-family="Georgia,serif" font-weight="900" font-size="76" fill="#facc15" letter-spacing="4">SPQR</text>
+      </g>
+</svg>

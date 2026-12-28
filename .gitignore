@@ -6,3 +6,5 @@ server/world-snapshot.bin
 server/world-snapshot.bin.tmp
 server/shields-snapshot.bin
 server/shields-snapshot.bin.tmp
+server/data/accounts.json
+server/data/accounts.json.tmp

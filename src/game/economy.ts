@@ -2,6 +2,7 @@ import { createStore } from '../lib/store';
 import { ABILITY_BY_ID, MAX_PLAYER_SHIELDS, type AbilityId } from './abilities';
 
 export const BASE_MAX_CLICKS = 80;
+export const GUEST_MAX_TROOPS = 40;
 export const BASE_REGEN_PER_SEC = 1.0;
 export const MAX_UNDERDOG_BOOST = 0.35;
 /** Harder, toned-down upgrade caps: Click Tank max +40 (120 total), Regen max +0.20/s. */
@@ -27,7 +28,7 @@ export interface EconomyState {
 }
 
 export const DEFAULT_ECONOMY: EconomyState = {
-  tokens: 40,
+  tokens: 50,
   captureDrip: 0,
   holdDripSec: 0,
   clickTankLevel: 0,
@@ -35,7 +36,7 @@ export const DEFAULT_ECONOMY: EconomyState = {
   abilities: {
     bomb: 1,
     fill: 1,
-    shield: 5,
+    shield: 12,
     spear: 1,
     overcharge: 1,
   },
@@ -50,9 +51,10 @@ export const economyStore = createStore<EconomyState>(DEFAULT_ECONOMY, {
   persistKey: 'hexglobe.economy.v2',
 });
 
-/** +5 max clicks per level, capped at +40 (120 total). */
-export function getMaxClicks(e: EconomyState = economyStore.get()): number {
-  return BASE_MAX_CLICKS + Math.min(e.clickTankLevel, MAX_CLICK_TANK_LEVEL) * 5;
+/** +5 max clicks per level, capped at +40 (120 total); Guests are hard-capped at 40 troops. */
+export function getMaxClicks(e: EconomyState = economyStore.get(), isGuest = false): number {
+  const normal = BASE_MAX_CLICKS + Math.min(e.clickTankLevel, MAX_CLICK_TANK_LEVEL) * 5;
+  return isGuest ? Math.min(GUEST_MAX_TROOPS, normal) : normal;
 }
 
 /** Steep 1.85^level cost curve so upgrades require sustained long-term play. */
