@@ -750,10 +750,10 @@ function extractDualBorders(lats, lngs, countryIdxs, provinceIndices, avgSpacing
     heads[b] = i;
   }
 
-  const maxD2 = (avgSpacing * 1.48) ** 2;
-  const halfEdge = avgSpacing * 0.56;
+  const maxD2 = (avgSpacing * 1.24) ** 2;
   const countrySegs = [];
   const provSegs = [];
+  const seenEdges = new Set();
 
   for (let i = 0; i < n; i++) {
     const ci = countryIdxs[i], pi = provinceIndices[i];
@@ -775,6 +775,8 @@ function extractDualBorders(lats, lngs, countryIdxs, provinceIndices, avgSpacing
               const dx = xs[j] - xi, dy = ys[j] - yi, dz = zs[j] - zi;
               const d2 = dx * dx + dy * dy + dz * dz;
               if (d2 <= maxD2 && d2 > 1e-10) {
+                const d = Math.sqrt(d2);
+                const halfEdge = (d / (2 * Math.sqrt(3))) * 1.01;
                 // Midpoint & perpendicular tangent vector -> exact shared hex edge!
                 let mx = (xi + xs[j]) * 0.5, my = (yi + ys[j]) * 0.5, mz = (zi + zs[j]) * 0.5;
                 const ml = Math.hypot(mx, my, mz) || 1;
@@ -791,6 +793,13 @@ function extractDualBorders(lats, lngs, countryIdxs, provinceIndices, avgSpacing
                 const lng1 = Math.round(Math.atan2(-p1z, p1x) / D2R * 100);
                 const lat2 = Math.round(Math.asin(Math.max(-1, Math.min(1, p2y / (Math.hypot(p2x, p2y, p2z) || 1)))) / D2R * 100);
                 const lng2 = Math.round(Math.atan2(-p2z, p2x) / D2R * 100);
+
+                // Canonical deduplication key
+                const k1 = `${lat1},${lng1}`;
+                const k2 = `${lat2},${lng2}`;
+                const key = k1 < k2 ? `${k1}|${k2}` : `${k2}|${k1}`;
+                if (seenEdges.has(key)) { j = next[j]; continue; }
+                seenEdges.add(key);
 
                 if (cj !== ci) countrySegs.push(lat1, lng1, lat2, lng2);
                 else provSegs.push(lat1, lng1, lat2, lng2);

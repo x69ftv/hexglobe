@@ -25,6 +25,7 @@ export function SettingsModal({ game }: { game: GameController }) {
   const theme = useStore(profileStore, (p) => p.theme);
   const sfxMuted = useStore(profileStore, (p) => p.muted);
   const music = useStore(musicStore, (m) => m);
+  const fps = useStore(sessionStore, (st) => st.fps);
   const dev = detectDeviceProfile();
 
   const close = () => {
@@ -39,7 +40,14 @@ export function SettingsModal({ game }: { game: GameController }) {
           <IconClose />
         </button>
 
-        <h2 className="text-xl font-semibold tracking-tight text-white">Settings</h2>
+        <div className="flex items-center gap-2 pr-8">
+          <h2 className="text-xl font-semibold tracking-tight text-white">Settings</h2>
+          {s.showFps && (
+            <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 font-mono text-[10.5px] font-bold text-emerald-300 tabular-nums">
+              {fps} FPS
+            </span>
+          )}
+        </div>
         <p className="mt-0.5 text-[12px] text-white/45">
           Detected: <span className="font-mono text-sky-300">{dev.tier}</span> ({dev.cores} cores, {dev.memoryGb}GB)
         </p>

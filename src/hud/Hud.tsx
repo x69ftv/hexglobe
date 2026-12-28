@@ -5,7 +5,6 @@ import { authStore } from '../game/auth';
 import { factionById, getDisplayCountry } from '../game/factions';
 import type { GameController } from '../game/GameController';
 import { openExclusiveDrawer, profileStore, sessionStore } from '../game/profile';
-import { settingsStore } from '../game/settings';
 import { useStore } from '../lib/store';
 import { AbilityDock, ArmedAbilityBanner } from './AbilityDock';
 import { AccountModal } from './AccountModal';
@@ -37,7 +36,6 @@ export function Hud({ game }: { game: GameController }) {
   const lbExpanded = useStore(sessionStore, (s) => s.leaderboardExpanded);
   const globalAlert = useStore(sessionStore, (s) => s.globalAlert);
   const blockedReason = useStore(sessionStore, (s) => s.blockedReason);
-  const showFps = useStore(settingsStore, (s) => s.showFps);
 
   return (
     <div className="pointer-events-none absolute inset-0 select-none font-sans">
@@ -127,7 +125,6 @@ export function Hud({ game }: { game: GameController }) {
         </div>
       )}
 
-      {showFps && <FpsBadge />}
       {lbExpanded && <LeaderboardModal game={game} />}
       <FormationsDrawer game={game} />
       <AccountModal game={game} />
@@ -327,15 +324,6 @@ function MobileBottomBar({ game }: { game: GameController }) {
           <IconSettings size={18} />
         </button>
       </div>
-    </div>
-  );
-}
-
-function FpsBadge() {
-  const fps = useStore(sessionStore, (s) => s.fps);
-  return (
-    <div className="glass safe-top absolute left-1/2 -translate-x-1/2 rounded-full px-2.5 py-0.5 font-mono text-[10px] text-emerald-300 tabular-nums">
-      {fps} FPS
     </div>
   );
 }

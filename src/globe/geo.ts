@@ -1,13 +1,21 @@
 const D2R = Math.PI / 180;
 
-/** 3× globe scale matched to the 3× denser (~250,000-tile) Goldberg hex world. */
-export const MAP_SCALE = 3.0;
-export const BASE_GLOBE_RADIUS = 2.0;
-export const GLOBE_RADIUS = BASE_GLOBE_RADIUS * MAP_SCALE; // 6.0
+export const BASE_TILE_COUNT = 81409;
+export const BASE_GLOBE_RADIUS = 5.0;
+
+/** Proportional sphere radius (strict 1:1:1 uniform scale so 3x denser tiles get 3x surface area). */
+export let GLOBE_RADIUS = BASE_GLOBE_RADIUS * Math.sqrt(247595 / BASE_TILE_COUNT);
+export let MAP_SCALE = GLOBE_RADIUS / 2.0;
+
+export function setGlobeScaleForTileCount(tileCount: number): number {
+  GLOBE_RADIUS = BASE_GLOBE_RADIUS * Math.sqrt(Math.max(1, tileCount) / BASE_TILE_COUNT);
+  MAP_SCALE = GLOBE_RADIUS / 2.0;
+  return GLOBE_RADIUS;
+}
 
 /**
- * Single unified spherical projection across the ocean sphere, instanced hex tiles,
- * thick LineSegments2 borders, shield/quiz sprites, and raycast picker.
+ * Single unified spherical projection across the ocean sphere, chunked instanced hex tiles,
+ * clean THREE.LineSegments borders, shield/quiz sprites, and O(1) sphere picker.
  * +Y is north, lng 0 faces +X, east is toward -Z (right-handed outside view).
  */
 export function latLngToVec3(

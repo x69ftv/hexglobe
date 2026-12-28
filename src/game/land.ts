@@ -1,3 +1,4 @@
+import { setGlobeScaleForTileCount } from '../globe/geo';
 import { initFactions } from './factions';
 import { buildTileSpatialHash } from './hexGrid';
 import type { AtlasMeta, Country, FormableAtlasEntry, LandData, Province } from './types';
@@ -46,6 +47,7 @@ export async function loadLand(base = `${import.meta.env.BASE_URL}data/`): Promi
 
   const dv = new DataView(gridBuf);
   const count = dv.getUint32(8, true);
+  setGlobeScaleForTileCount(count);
   let off = 16;
 
   const latI16 = new Int16Array(gridBuf, off, count); off += count * 2;

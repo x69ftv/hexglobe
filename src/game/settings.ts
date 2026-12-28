@@ -40,7 +40,7 @@ const TIER_DEFAULTS: Record<DeviceTier, Partial<Settings>> = {
   },
   'mid-mobile': {
     graphicsPreset: 'medium',
-    maxDpr: 1.25,
+    maxDpr: 1,
     animationsEnabled: true,
     reducedMotion: false,
     elevationDepth: 0.85,
@@ -48,7 +48,7 @@ const TIER_DEFAULTS: Record<DeviceTier, Partial<Settings>> = {
   },
   desktop: {
     graphicsPreset: 'high',
-    maxDpr: 2,
+    maxDpr: 1.5,
     animationsEnabled: true,
     reducedMotion: false,
     elevationDepth: 1.0,
@@ -60,7 +60,7 @@ export const DEFAULT_SETTINGS: Settings = {
   devicePreset: 'auto',
   detectedTier: detected.tier,
   graphicsPreset: 'high',
-  maxDpr: 2,
+  maxDpr: 1.5,
   animationsEnabled: true,
   reducedMotion: false,
   showFps: false,

@@ -102,8 +102,8 @@ function buildTierProfile(
     return {
       ...base,
       tier,
-      maxDpr: 1.25,
-      antialias: true,
+      maxDpr: 1,
+      antialias: false,
       oceanSegsW: 84,
       oceanSegsH: 64,
       atmoSegsW: 52,
@@ -116,7 +116,7 @@ function buildTierProfile(
   return {
     ...base,
     tier,
-    maxDpr: 2,
+    maxDpr: 1.5 as 2,
     antialias: true,
     oceanSegsW: 160,
     oceanSegsH: 120,

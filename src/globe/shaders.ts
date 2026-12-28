@@ -1,22 +1,20 @@
 /**
- * GLSL for the 3x-denser InstancedMesh globe (~248k tiles, 1 draw call):
- * - Single InstancedMesh template prism + per-instance aCenter & aTileIndex
- * - GPU back-hemisphere horizon culling for locked 60fps on mobile & desktop
- * - Sleek low-profile inlaid plates (unclaimed 100% flush, claimed razor-thin step)
- * - Frame-0 instant color/flag flip + fast 120ms non-bouncy exponential ease-out settle
- * - Crisp 90ms emissive tap flash + lightweight hover lift + hit-based shield rim (1..8)
- * - 5-theme ocean tinting (uOceanTint) + zoom-only province border fade
+ * GLSL for the chunk-culled InstancedMesh globe (~247k tiles across ~48 regional chunks):
+ * - Static per-tile instanceMatrix (position + tangent orientation + exact hexRadius scale)
+ * - Per-tile instanceColor (updated only on chunks where ownership changed)
+ * - Lightweight 6-triangle flat hex prism with razor-thin 1.5% seam
+ * - Fast 120ms ease-out settle, 90ms emissive tap flash, shield rim, ability preview
+ * - 5-theme ocean tinting (uOceanTint)
  */
 
 export const MAX_WAVES = 4;
 
 export const TILE_VERT = /* glsl */ `
 uniform sampler2D uColorTex;    // rgb = dominant country color, a = atlasIndex + 1 (0 = unclaimed)
-uniform sampler2D uAnimTex;     // r = claim time (s), g = flash strength, b = shieldCount (0..8), a = previewMode (0..3)
+uniform sampler2D uAnimTex;     // r = claim time (s), g = flash strength, b = shieldCount (0..99), a = previewMode (0..3)
 uniform sampler2D uClusterTex;  // xy = normalized offset inside cluster, zw = tile scale inside cluster
 uniform int uTexWidth;
 uniform float uGlobeRadius;
-uniform float uHexRadius;
 uniform float uTime;
 uniform float uHover;
 uniform float uHoverSmooth;
@@ -24,15 +22,10 @@ uniform float uZoomBlend;
 uniform float uElevationScale;
 uniform float uGapOpacity;
 uniform float uAnimEnabled;
-uniform vec3 uCamDir;
 uniform vec4 uWaves[${MAX_WAVES}]; // xyz = unit-sphere origin, w = start time
 
-// Shared hex prism template attributes
-attribute float aTop;
 attribute float aEdge;
 attribute vec2 aLocalUV;
-// Per-instance attributes
-attribute vec3 aCenter;
 attribute float aTileIndex;
 
 varying vec3 vColor;
@@ -46,7 +39,6 @@ varying vec3 vUnitPos;
 varying vec3 vNormalW;
 varying vec3 vWorldPos;
 varying float vEdge;
-varying float vTop;
 varying float vHover;
 varying float vFlash;
 varying float vWave;
@@ -54,24 +46,17 @@ varying float vShields;
 varying float vPreviewMode;
 
 void main() {
-  vec3 center = normalize(aCenter);
-
-  // GPU back-hemisphere horizon culling (skips rasterization of far-side tiles)
-  if (dot(center, uCamDir) < -0.18) {
-    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    return;
-  }
-
   int idx = int(aTileIndex + 0.5);
   ivec2 tc = ivec2(idx % uTexWidth, idx / uTexWidth);
   vec4 col = texelFetch(uColorTex, tc, 0);
   vec4 anim = texelFetch(uAnimTex, tc, 0);
   vec4 cl = texelFetch(uClusterTex, tc, 0);
 
+  vec3 center = normalize(instanceMatrix[2].xyz);
   float claimed = step(0.5, col.a);
   float inCluster = step(1e-5, cl.z) * claimed;
 
-  // Fast, crisp 120ms non-bouncy exponential ease-out micro-settle
+  // Fast 120ms non-bouncy exponential ease-out micro-settle
   float t = max(uTime - anim.x, 0.0);
   float pSettle = clamp(t / 0.12, 0.0, 1.0);
   float settle = mix(1.0, 1.0 - pow(1.0 - pSettle, 3.0), uAnimEnabled);
@@ -94,38 +79,30 @@ void main() {
     }
   }
 
-  // Orthonormal tangent basis on the unit sphere at tile centroid
-  vec3 upRef = abs(center.y) > 0.99 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
-  vec3 tangent = normalize(cross(upRef, center));
-  vec3 bitangent = cross(center, tangent);
+  // Slight seam closure when clusters unify on zoom-out or gaps are lowered
+  float seamExpand = 1.0 + uZoomBlend * inCluster * 0.024 + (1.0 - uGapOpacity) * 0.016;
+  vec4 baseLocal = vec4(position.xy * seamExpand, 0.0, 1.0);
+  vec4 instPos = instanceMatrix * baseLocal;
 
-  // Smoothly expand inset edges when gaps fade or same-country clusters unify on zoom-out
-  float effectiveGap = uGapOpacity * (1.0 - uZoomBlend * inCluster * 0.96);
-  float insetScale = 1.0 - effectiveGap * 0.082;
-  vec2 localXY = position.xy * (uHexRadius * insetScale);
-  vec3 dir = normalize(center + tangent * localXY.x + bitangent * localXY.y);
-
-  // Sleek low-profile plates: unclaimed completely flush, claimed razor-thin inlaid step
-  float baseH = mix(0.00035, 0.00035 + 0.00145 * settle * uElevationScale, claimed);
-  float h = baseH + hoverAmt * 0.0003 + wave * 0.0012;
-  float r = mix(0.9993, 1.0 + h, aTop);
-  vec4 world = modelMatrix * vec4(dir * (r * uGlobeRadius), 1.0);
-
-  vec3 sideNrm = normalize(tangent * position.x + bitangent * position.y + center * 0.3);
-  vec3 nrm = mix(sideNrm, dir, aTop);
+  // Subtle low-profile elevation step along unit normal
+  float h = (0.0002 + claimed * 0.00095 * settle * uElevationScale + hoverAmt * 0.00022 + wave * 0.00085) * uGlobeRadius;
+  vec4 world = modelMatrix * vec4(instPos.xyz + center * h, 1.0);
 
   vWorldPos = world.xyz;
-  vNormalW = normalize(mat3(modelMatrix) * nrm);
-  vColor = col.rgb;
+  vNormalW = normalize(mat3(modelMatrix) * center);
+  #ifdef USE_INSTANCING_COLOR
+    vColor = mix(col.rgb, instanceColor.rgb, claimed);
+  #else
+    vColor = col.rgb;
+  #endif
   vClaimed = claimed;
   vFlagIdx = col.a - 1.0;
   vInCluster = inCluster;
   vLocalUV = aLocalUV;
   vClusterUV = cl.xy + (aLocalUV - 0.5) * cl.zw;
   vCenterDir = center;
-  vUnitPos = dir;
+  vUnitPos = normalize(instPos.xyz);
   vEdge = aEdge;
-  vTop = aTop;
   vHover = hoverAmt;
   vFlash = exp(-t / 0.042) * anim.y * uAnimEnabled;
   vWave = min(wave, 1.0);
@@ -159,7 +136,6 @@ varying vec3 vUnitPos;
 varying vec3 vNormalW;
 varying vec3 vWorldPos;
 varying float vEdge;
-varying float vTop;
 varying float vHover;
 varying float vFlash;
 varying float vWave;
@@ -185,16 +161,13 @@ vec3 sampleFlag(float idx, vec2 uv) {
 void main() {
   vec3 N = normalize(vNormalW);
   vec3 V = normalize(cameraPosition - vWorldPos);
-  float wall = 1.0 - step(-0.5, vEdge);
   float edge = clamp(vEdge, 0.0, 1.0);
 
   vec3 base;
   float blend = uZoomBlend * vInCluster;
 
   if (vClaimed > 0.5) {
-    if (wall > 0.5) {
-      base = vColor;
-    } else if (blend <= 0.001) {
+    if (blend <= 0.001) {
       base = sampleFlag(vFlagIdx, vLocalUV);
     } else if (blend >= 0.999) {
       base = sampleFlag(vFlagIdx, vClusterUV);
@@ -204,7 +177,6 @@ void main() {
       base = mix(perTile, unified, blend);
     }
   } else {
-    // Realistic color-only land biome/desert/mountain/polar color blended gently with theme tint
     vec3 ec = texture2D(uEarthTex, sphereToEquirectUV(normalize(vCenterDir))).rgb;
     vec3 ep = texture2D(uEarthTex, sphereToEquirectUV(normalize(vUnitPos))).rgb;
     base = mix(ec, ep, 0.35);
@@ -214,51 +186,47 @@ void main() {
     float lum = dot(base, vec3(0.299, 0.587, 0.114));
     vec3 themedLand = uLandTint * (0.65 + lum * 0.95);
     base = mix(base, themedLand, clamp(uOceanTint * 0.65, 0.0, 0.62));
-    // Ultra-subtle hex rim for crisp grid clarity without clutter
-    base *= mix(1.0, 0.86, smoothstep(0.84, 0.99, edge) * (1.0 - wall));
+    // Subtle 1.5% hex seam shading
+    base *= mix(1.0, 0.9, smoothstep(0.88, 1.0, edge));
   }
 
   float diff = max(dot(N, uLightDir), 0.0);
-  vec3 c = base * (0.56 + 0.54 * diff);
-  c += base * vClaimed * 0.16;
+  vec3 c = base * (0.58 + 0.52 * diff);
+  c += base * vClaimed * 0.14;
 
-  // Soft crisp micro-bevel on claimed plates
-  float bevel = smoothstep(0.85, 0.99, edge) * (1.0 - wall);
-  c += bevel * mix(vec3(0.0), (vColor * 0.16 + 0.025) * (1.0 - 0.85 * blend), vClaimed);
-
-  // Thin side-edges read as subtle darkened micro-bevels
-  c *= mix(1.0, 0.38 + 0.32 * vTop, wall);
+  // Crisp subtle edge highlight on claimed tiles
+  float bevel = smoothstep(0.89, 1.0, edge);
+  c += bevel * mix(vec3(0.0), (vColor * 0.14 + 0.02) * (1.0 - 0.85 * blend), vClaimed);
 
   vec3 H = normalize(uLightDir + V);
-  c += pow(max(dot(N, H), 0.0), 52.0) * mix(0.015, 0.12, vClaimed) * (1.0 - wall);
+  c += pow(max(dot(N, H), 0.0), 48.0) * mix(0.015, 0.1, vClaimed);
 
-  // Subtle thin border highlight on individual shielded tiles
-  if (vClaimed > 0.5 && vShields > 0.5 && wall < 0.5) {
+  // Subtle protective rim on shielded tiles
+  if (vClaimed > 0.5 && vShields > 0.5) {
     float lvl = clamp(vShields / 8.0, 0.0, 1.0);
-    float rim = smoothstep(mix(0.91, 0.82, lvl), 0.99, edge);
-    float pulse = 0.85 + 0.15 * sin(uTime * 2.4 + vUnitPos.y * 8.0);
+    float rim = smoothstep(mix(0.9, 0.82, lvl), 0.99, edge);
+    float pulse = 0.86 + 0.14 * sin(uTime * 2.4 + vUnitPos.y * 8.0);
     vec3 rimCol = mix(vec3(0.32, 0.82, 1.0), vec3(0.98, 0.82, 0.34), smoothstep(0.65, 0.95, lvl));
-    c += rimCol * rim * mix(0.24, 0.48, lvl) * pulse;
+    c += rimCol * rim * mix(0.22, 0.45, lvl) * pulse;
   }
 
   // Ability targeting preview tint (1 = Bomb, 2 = Shield, 3 = Spear)
-  if (vPreviewMode > 0.5 && wall < 0.5) {
+  if (vPreviewMode > 0.5) {
     float p = 0.65 + 0.35 * sin(uTime * 7.0);
     vec3 tint = vPreviewMode < 1.5
       ? vec3(1.0, 0.32, 0.16)
       : (vPreviewMode < 2.5 ? vec3(0.22, 0.86, 1.0) : vec3(0.95, 0.72, 0.18));
-    c = mix(c, tint, 0.44 * p) + tint * smoothstep(0.75, 0.99, edge) * 0.4;
+    c = mix(c, tint, 0.44 * p) + tint * smoothstep(0.76, 0.99, edge) * 0.38;
   }
 
-  // Clean lightweight hover lift
   c += vHover * mix(vec3(0.11), vec3(0.12) + vColor * 0.14, vClaimed);
-  c += vHover * smoothstep(0.8, 0.98, edge) * (1.0 - wall) * 0.18;
+  c += vHover * smoothstep(0.82, 0.98, edge) * 0.18;
 
   c += vWave * mix(uAtmo * 0.25, vColor * 0.35, vClaimed);
-  c += vFlash * vec3(1.0, 0.98, 0.94) * 0.42;
+  c += vFlash * vec3(1.0, 0.98, 0.94) * 0.4;
 
   float fres = pow(1.0 - max(dot(N, V), 0.0), 3.2);
-  c += uAtmo * fres * 0.09;
+  c += uAtmo * fres * 0.08;
 
   gl_FragColor = vec4(c, 1.0);
 }
