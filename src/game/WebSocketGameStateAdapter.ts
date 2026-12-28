@@ -69,11 +69,14 @@ export function defaultStatusUrl(): string {
   return '/status';
 }
 
+const DUP_IP_MSG = 'Duplicate Session Blocked: Only 1 browser per IP is allowed.';
+
 export class WebSocketGameStateAdapter extends LocalGameStateAdapter {
   override readonly mode = 'remote' as const;
   private socket: WebSocket | null = null;
   private disposed = false;
   private blocked = false;
+  private probedIpv4: string | null = null;
   private reconnectDelay = 1000;
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private connState: ConnectionState = { status: 'connecting', online: 0 };
@@ -150,6 +153,18 @@ export class WebSocketGameStateAdapter extends LocalGameStateAdapter {
   override async connect(): Promise<void> {
     this.disposed = false;
     this.blocked = false;
+    if (!this.probedIpv4) {
+      try {
+        const ac = new AbortController();
+        const t = setTimeout(() => ac.abort(), 1200);
+        const res = await fetch('https://api4.ipify.org?format=json', { signal: ac.signal });
+        clearTimeout(t);
+        if (res.ok) {
+          const data = (await res.json()) as { ip?: string };
+          if (data.ip && /^\d{1,3}(\.\d{1,3}){3}$/.test(data.ip)) this.probedIpv4 = data.ip;
+        }
+      } catch { /* non-blocking */ }
+    }
     this.openSocket();
   }
 
@@ -184,7 +199,10 @@ export class WebSocketGameStateAdapter extends LocalGameStateAdapter {
     clearTimeout(this.reconnectTimer);
     this.setConnState({ status: this.connState.online === 0 ? 'connecting' : 'reconnecting' });
 
-    const ws = new WebSocket(this.url);
+    const wsUrl = this.probedIpv4
+      ? `${this.url}${this.url.includes('?') ? '&' : '?'}ipv4=${encodeURIComponent(this.probedIpv4)}`
+      : this.url;
+    const ws = new WebSocket(wsUrl);
     this.socket = ws;
 
     ws.onopen = () => {
@@ -196,8 +214,11 @@ export class WebSocketGameStateAdapter extends LocalGameStateAdapter {
     ws.onmessage = (event) => this.handleMessage(String(event.data));
     ws.onclose = (ev) => {
       if (this.disposed) return;
-      if (ev.code === 4002 || ev.code === 4003) {
+      if (ev.code === 4002 || ev.code === 4003 || ev.code === 4004) {
         this.blocked = true;
+        if (ev.code === 4003 || ev.reason === 'IP_LIMIT_EXCEEDED') {
+          this.blockedListeners.forEach((l) => l('IP_LIMIT_EXCEEDED', DUP_IP_MSG));
+        }
         this.setConnState({ status: 'offline', online: 0 });
         return;
       }
@@ -223,12 +244,15 @@ export class WebSocketGameStateAdapter extends LocalGameStateAdapter {
     if (t === 'blocked') {
       this.blocked = true;
       const code = String(msg.code ?? 'blocked');
-      const message = String(msg.message ?? 'Connection blocked by server.');
+      const message =
+        code === 'IP_LIMIT_EXCEEDED' || code === 'ip_limit'
+          ? DUP_IP_MSG
+          : String(msg.message ?? 'Connection blocked by server.');
       this.blockedListeners.forEach((l) => l(code, message));
       this.setConnState({ status: 'offline', online: 0 });
     } else if (t === 'snapshot' && typeof msg.ownersRle === 'string') {
-      const owners = decodeUint16Rle(msg.ownersRle, this.land.cells.length);
-      const shieldsU16 = typeof msg.shieldsRle === 'string' ? decodeUint16Rle(msg.shieldsRle, this.land.cells.length) : null;
+      const owners = decodeUint16Rle(msg.ownersRle, this.land.tileCount);
+      const shieldsU16 = typeof msg.shieldsRle === 'string' ? decodeUint16Rle(msg.shieldsRle, this.land.tileCount) : null;
       if (owners) this.loadOwners(owners, shieldsU16 ? Uint8Array.from(shieldsU16) : undefined);
       if (msg.activeFormations && typeof msg.activeFormations === 'object') {
         this.formationListeners.forEach((l) => l({ type: 'snapshot', formations: msg.activeFormations as Record<number, ActiveFormation> }));

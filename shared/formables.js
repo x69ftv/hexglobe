@@ -28,6 +28,7 @@ export const FORMABLES = [
   // --- Kurdistan Exclusive ---
   {
     id: 'median_empire',
+    code: 'MEDIAN',
     name: 'Median Empire',
     category: 'Kurdistan Exclusive',
     color: '#d97706',
@@ -607,7 +608,7 @@ export function buildFormableTileSets(land) {
   const provinces = land.provinces || [];
   const countryIndices = land.countryIndices;
   const provinceIndices = land.provinceIndices;
-  const n = land.cells.length;
+  const n = land.tileCount ?? (land.cells ? land.cells.length : countryIndices.length);
 
   const codeToIdx = new Map();
   const nameByCode = new Map();

@@ -191,6 +191,15 @@ class SoundEngine {
     });
   }
 
+  /** Crisp alert ping when a new Solo or Server-Wide Mega Quiz spawns. */
+  quizPing(): void {
+    if (!settingsStore.get().questChime) return;
+    const ctx = this.ready();
+    if (!ctx) return;
+    const t = ctx.currentTime + 0.01;
+    [880, 1174.66, 1760].forEach((f, i) => this.bell(f, t + i * 0.065, 0.14, 0.75));
+  }
+
   /** Dramatic descending shatter crunch when an active empire collapses. */
   collapseShatter(): void {
     if (!settingsStore.get().questChime) return;

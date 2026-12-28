@@ -1,5 +1,10 @@
 export type RippleStyle = 'ring' | 'double' | 'hex' | 'shockwave';
-export type ThemeId = 'abyss' | 'aurora' | 'ember' | 'glacier' | 'solar';
+export type ThemeId =
+  | 'orbital-dark'
+  | 'paradox-parchment'
+  | 'tactical-neon'
+  | 'imperial-crimson'
+  | 'winter-campaign';
 export type BadgeId = 'pathfinder' | 'globetrotter' | 'rapid' | 'centurion' | 'cartographer' | 'warden';
 
 export interface RippleDef {
@@ -16,9 +21,16 @@ export interface AtmosphereTheme {
   shallow: string;
   grid: string;
   land: string;
-  /** CSS backdrop gradient stops behind the canvas. */
+  /** High-visibility two-tier border colors */
+  borderOuter: string;
+  borderInner: string;
+  borderProvince: string;
+  /** CSS backdrop + HUD accent variables */
   bgInner: string;
   bgOuter: string;
+  hudAccent: string;
+  hudBorder: string;
+  oceanTint: number; // 0..1 blend toward theme deep/shallow palette
 }
 
 export interface BadgeDef {
@@ -37,29 +49,89 @@ export const RIPPLES: RippleDef[] = [
 
 export const THEMES: AtmosphereTheme[] = [
   {
-    id: 'abyss', name: 'Abyss',
-    atmosphere: '#4f8fe8', deep: '#03060d', shallow: '#0b1a33', grid: '#5f8fd6', land: '#262a31',
-    bgInner: '#0a1324', bgOuter: '#020308',
+    id: 'orbital-dark',
+    name: 'Orbital Dark',
+    atmosphere: '#5496f0',
+    deep: '#040a17',
+    shallow: '#0f3057',
+    grid: '#699ee8',
+    land: '#28303b',
+    borderOuter: '#020617',
+    borderInner: '#f1f5f9',
+    borderProvince: '#0f172a',
+    bgInner: '#0a1324',
+    bgOuter: '#020308',
+    hudAccent: '#38bdf8',
+    hudBorder: 'rgba(255,255,255,0.12)',
+    oceanTint: 0.16,
   },
   {
-    id: 'aurora', name: 'Aurora',
-    atmosphere: '#3fe0b0', deep: '#020a0a', shallow: '#0a2626', grid: '#4fd1b0', land: '#252b2b',
-    bgInner: '#06191a', bgOuter: '#010505',
+    id: 'paradox-parchment',
+    name: 'Paradox Parchment',
+    atmosphere: '#e6c27a',
+    deep: '#2b2418',
+    shallow: '#5f4d32',
+    grid: '#b59358',
+    land: '#8a7654',
+    borderOuter: '#1c1208',
+    borderInner: '#f6e3ba',
+    borderProvince: '#3c2a15',
+    bgInner: '#241c11',
+    bgOuter: '#0a0704',
+    hudAccent: '#eab308',
+    hudBorder: 'rgba(234,194,122,0.28)',
+    oceanTint: 0.62,
   },
   {
-    id: 'ember', name: 'Ember',
-    atmosphere: '#ff8a4c', deep: '#0a0504', shallow: '#22120b', grid: '#d8875a', land: '#2c2725',
-    bgInner: '#1c0d07', bgOuter: '#050202',
+    id: 'tactical-neon',
+    name: 'Tactical Neon',
+    atmosphere: '#22d3ee',
+    deep: '#020810',
+    shallow: '#083344',
+    grid: '#22d3ee',
+    land: '#1e293b',
+    borderOuter: '#020617',
+    borderInner: '#67e8f9',
+    borderProvince: '#f59e0b',
+    bgInner: '#051923',
+    bgOuter: '#010408',
+    hudAccent: '#22d3ee',
+    hudBorder: 'rgba(34,211,238,0.26)',
+    oceanTint: 0.48,
   },
   {
-    id: 'glacier', name: 'Glacier',
-    atmosphere: '#bfe6ff', deep: '#04080d', shallow: '#13222f', grid: '#a9cbe6', land: '#2a2e33',
-    bgInner: '#101b26', bgOuter: '#03050a',
+    id: 'imperial-crimson',
+    name: 'Imperial Crimson',
+    atmosphere: '#f59e0b',
+    deep: '#19080c',
+    shallow: '#45121d',
+    grid: '#e5a93b',
+    land: '#351c20',
+    borderOuter: '#120306',
+    borderInner: '#fde047',
+    borderProvince: '#7f1d1d',
+    bgInner: '#210a0f',
+    bgOuter: '#070203',
+    hudAccent: '#f59e0b',
+    hudBorder: 'rgba(245,158,11,0.28)',
+    oceanTint: 0.56,
   },
   {
-    id: 'solar', name: 'Solar',
-    atmosphere: '#ffd36b', deep: '#080705', shallow: '#1f190b', grid: '#d9b45a', land: '#2b2924',
-    bgInner: '#1a1407', bgOuter: '#050402',
+    id: 'winter-campaign',
+    name: 'Winter Campaign',
+    atmosphere: '#cfe9ff',
+    deep: '#0d1926',
+    shallow: '#2b4a66',
+    grid: '#b7d7f2',
+    land: '#445463',
+    borderOuter: '#0b1220',
+    borderInner: '#f0f9ff',
+    borderProvince: '#1e3a5f',
+    bgInner: '#132232',
+    bgOuter: '#050a12',
+    hudAccent: '#93c5fd',
+    hudBorder: 'rgba(191,219,254,0.26)',
+    oceanTint: 0.52,
   },
 ];
 
@@ -72,6 +144,7 @@ export const BADGES: BadgeDef[] = [
   { id: 'cartographer', name: 'Cartographer', glyph: '✧', description: 'Left a mark on 6 continents.' },
 ];
 
-export const themeById = (id: ThemeId): AtmosphereTheme => THEMES.find((t) => t.id === id) ?? THEMES[0];
+export const themeById = (id: ThemeId): AtmosphereTheme =>
+  THEMES.find((t) => t.id === id) ?? THEMES[0];
 export const badgeById = (id: BadgeId): BadgeDef | undefined => BADGES.find((b) => b.id === id);
 export const rippleById = (id: RippleStyle): RippleDef => RIPPLES.find((r) => r.id === id) ?? RIPPLES[0];

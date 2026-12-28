@@ -1,13 +1,12 @@
 /**
  * Hexglobe — Cloudflare Workers + SQLite Durable Object Entry Point
  *
- * Runs cleanly on the $0 Cloudflare Workers Free tier (`new_sqlite_classes`).
- * - Outer Worker routes `/ws`, `/api/*`, `/status`, `/health`, and `/trigger-mega-quiz`
- *   to the single global Durable Object `HEXGLOBE_ROOM` (`idFromName("global-globe")`).
- * - All other routes are served from `env.ASSETS` (`./dist`) with SPA fallback.
- * - Multi-MB static datasets (`land-hexes.json`, `flag-atlas.json`, `quiz-questions.json`)
- *   are fetched lazily from `env.ASSETS` so the Worker bundle itself stays tiny.
- * - Accounts, sessions, and world snapshots persist permanently inside `this.ctx.storage.sql`.
+ * - Runs on the $0 Workers Free tier (`new_sqlite_classes = ["HexglobeRoom"]`).
+ * - Loads compact binary world dataset (`world-meta.json` + `world-grid.bin`, ~2.36 MB)
+ *   into `Uint16Array` / `Uint8Array` views (~4 MB RAM, well under Cloudflare's 128 MB cap).
+ * - Uses WebSocket Hibernation API (`ctx.acceptWebSocket` / `ctx.getWebSockets` / `serializeAttachment`)
+ *   so the 1-browser-per-IP lock (with IPv6 `/64` prefix + optional `?ipv4=` dual-stack linking)
+ *   survives Durable Object hibernation and blocks Chrome + Brave on the same router.
  */
 import { DurableObject } from 'cloudflare:workers';
 import {
@@ -30,6 +29,7 @@ const GUEST_MAX_TROOPS = 40;
 const AUTH_MAX_TROOPS = 120;
 const VPN_CACHE_TTL_MS = 15 * 60_000;
 const ABILITY_POOL = ['bomb', 'fill', 'shield', 'shield', 'spear', 'overcharge'];
+const DUP_IP_MSG = 'Duplicate Session Blocked: Only 1 browser per IP is allowed.';
 
 const DATACENTER_ASN_RE =
   /\b(amazon|aws|google\s*cloud|microsoft|azure|digitalocean|linode|akamai\s*connected|vultr|ovh|hetzner|choopa|m247|nordvpn|expressvpn|surfshark|mullvad|proton|private\s*internet|oracle\s*cloud|contabo|leaseweb|datacamp|tzulo|hosting|datacenter|vpn|proxy)\b/i;
@@ -41,7 +41,7 @@ const CORS_HEADERS = {
 };
 
 // ---------------------------------------------------------------------------
-// Helpers: RLE & Web Crypto PBKDF2-SHA256 Auth
+// Helpers: Compact RLE, IPv6 /64 Subnet Normalization & Web Crypto Auth
 // ---------------------------------------------------------------------------
 function encodeUint16Rle(arr) {
   const n = arr.length;
@@ -123,24 +123,45 @@ async function verifyPassword(password, saltHex, expectedHex) {
 }
 
 function normalizeIp(raw) {
-  if (!raw) return 'unknown';
-  let ip = String(raw).split(',')[0].trim();
+  if (!raw) return '';
+  let ip = String(raw).split(',')[0].trim().toLowerCase();
   if (ip.startsWith('::ffff:')) ip = ip.slice(7);
   return ip;
 }
 
-function getClientIp(request) {
-  const cfIp = request.headers.get('CF-Connecting-IP');
-  if (cfIp) return normalizeIp(cfIp);
-  const xff = request.headers.get('x-forwarded-for');
-  if (xff) return normalizeIp(xff);
-  const realIp = request.headers.get('x-real-ip');
-  if (realIp) return normalizeIp(realIp);
-  return '127.0.0.1';
+function isValidIpv4(ip) {
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(ip);
+}
+
+/** Expands an IPv6 address and returns its `/64` prefix (first 4 hextets). */
+function getIpSubnet(ip) {
+  if (!ip) return '';
+  if (!ip.includes(':')) return ip;
+  const parts = ip.split('::');
+  const left = parts[0] ? parts[0].split(':').filter(Boolean) : [];
+  const right = parts[1] ? parts[1].split(':').filter(Boolean) : [];
+  const missing = Math.max(0, 8 - (left.length + right.length));
+  const full = [...left, ...Array(missing).fill('0'), ...right].slice(0, 8).map((h) => h.padStart(4, '0'));
+  return `${full[0]}:${full[1]}:${full[2]}:${full[3]}::/64`;
+}
+
+function extractClientIdentity(request) {
+  const url = new URL(request.url);
+  const rawIp =
+    request.headers.get('CF-Connecting-IP') ||
+    request.headers.get('CF-Connecting-IPv6') ||
+    request.headers.get('x-forwarded-for') ||
+    request.headers.get('x-real-ip') ||
+    '127.0.0.1';
+  const ip = normalizeIp(rawIp) || '127.0.0.1';
+  const subnet = getIpSubnet(ip);
+  const rawV4 = normalizeIp(url.searchParams.get('ipv4') || '');
+  const ipv4 = isValidIpv4(rawV4) ? rawV4 : (isValidIpv4(ip) ? ip : '');
+  return { ip, subnet, ipv4 };
 }
 
 function isLocalIp(ip) {
-  return ip === '127.0.0.1' || ip === '::1' || ip === 'localhost' || ip === '';
+  return ip === '127.0.0.1' || ip === '::1' || ip === '0000:0000:0000:0000::/64' || ip === 'localhost' || ip === '';
 }
 
 function hasProxyHeaders(request) {
@@ -149,6 +170,16 @@ function hasProxyHeaders(request) {
     request.headers.get('x-proxy-id') ||
     request.headers.get('forwarded'),
   );
+}
+
+function identitiesConflict(a, b) {
+  if (!a || !b) return false;
+  if (a.ip && b.ip && a.ip === b.ip) return true;
+  if (a.subnet && b.subnet && a.subnet === b.subnet) return true;
+  if (a.ipv4 && b.ipv4 && a.ipv4 === b.ipv4) return true;
+  if (a.ipv4 && b.ip && a.ipv4 === b.ip) return true;
+  if (b.ipv4 && a.ip && b.ipv4 === a.ip) return true;
+  return false;
 }
 
 function jsonResponse(payload, status = 200) {
@@ -179,10 +210,10 @@ export default {
       pathname === '/trigger-mega-quiz';
 
     if (isDynamic) {
-      const id = env.HEXGLOBE_ROOM.idFromName('global-globe');
+      const targetName = pathname.startsWith('/api/auth/') ? 'global-globe' : 'global-globe-v6';
+      const id = env.HEXGLOBE_ROOM.idFromName(targetName);
       const stub = env.HEXGLOBE_ROOM.get(id);
 
-      // Forward Cloudflare ASN/org metadata to the Durable Object for VPN/datacenter checks.
       const headers = new Headers(request.headers);
       if (request.cf?.asn) headers.set('x-cf-asn', String(request.cf.asn));
       if (request.cf?.asOrganization) headers.set('x-cf-as-org', String(request.cf.asOrganization));
@@ -191,7 +222,6 @@ export default {
       return stub.fetch(forwarded);
     }
 
-    // Serve static files from `./dist` via Workers Assets binding with SPA fallback.
     const assetRes = await env.ASSETS.fetch(request);
     if (assetRes.status === 404 && (request.method === 'GET' || request.method === 'HEAD') && !hasFileExtension(pathname)) {
       return env.ASSETS.fetch(new Request(new URL('/index.html', request.url), request));
@@ -201,7 +231,7 @@ export default {
 };
 
 // ---------------------------------------------------------------------------
-// Single Global SQLite-Backed Durable Object
+// Single Global SQLite-Backed Durable Object (WebSocket Hibernation Enabled)
 // ---------------------------------------------------------------------------
 export class HexglobeRoom extends DurableObject {
   constructor(ctx, env) {
@@ -210,7 +240,6 @@ export class HexglobeRoom extends DurableObject {
     this.env = env;
     this.sql = ctx.storage.sql;
 
-    // Initialize permanent SQLite schema for accounts, sessions, and world snapshot.
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS accounts (
         username_lower TEXT PRIMARY KEY,
@@ -230,18 +259,18 @@ export class HexglobeRoom extends DurableObject {
       );
     `);
 
-    // Runtime world state (loaded lazily from env.ASSETS + SQLite)
     this.initPromise = null;
     this.initialized = false;
     this.tileCount = 0;
     this.countryCount = 0;
     this.countries = [];
     this.provinces = [];
-    this.provinceIndices = [];
+    this.provinceIndices = new Uint16Array(0);
     this.quizBank = [];
     this.formableAtlasById = new Map();
     this.formableTileSets = new Map();
 
+    // Compact binary buffers (~4 MB total for 247k+ tiles)
     this.board = new Uint16Array(0);
     this.shields = new Uint8Array(0);
     this.counts = new Int32Array(0);
@@ -257,9 +286,8 @@ export class HexglobeRoom extends DurableObject {
     this.totalClaimed = 0;
     this.dirty = false;
 
-    // Connections & anti-cheat
-    this.clients = new Map(); // WebSocket -> meta
-    this.activeIpSessions = new Map(); // ip -> WebSocket
+    // Rate limiting & VPN cache (ephemeral per wake; IP lock lives on socket attachments!)
+    this.rateWindows = new Map(); // clientId -> number[]
     this.vpnCache = new Map(); // ip -> { blocked, reason, expiresAt }
     this.nextClientId = 1;
 
@@ -287,39 +315,62 @@ export class HexglobeRoom extends DurableObject {
     return fallback;
   }
 
+  async _fetchAssetBuffer(path) {
+    const res = await this.env.ASSETS.fetch(new Request(`https://assets.local${path}`));
+    if (!res.ok) throw new Error(`Failed to fetch ${path}: HTTP ${res.status}`);
+    return await res.arrayBuffer();
+  }
+
   async _loadWorldData() {
-    const [landData, atlasData, quizBank] = await Promise.all([
-      this._fetchAssetJson('/data/land-hexes.json', null),
+    const [meta, gridBuf, atlasData, quizBank] = await Promise.all([
+      this._fetchAssetJson('/data/world-meta.json', null),
+      this._fetchAssetBuffer('/data/world-grid.bin'),
       this._fetchAssetJson('/data/flag-atlas.json', { formables: [] }),
       this._fetchAssetJson('/data/quiz-questions.json', []),
     ]);
-    if (!landData || !Array.isArray(landData.cells)) {
-      throw new Error('Failed to load /data/land-hexes.json from ASSETS binding');
+    if (!meta || !gridBuf) {
+      throw new Error('Failed to load world-meta.json / world-grid.bin from ASSETS binding');
     }
 
-    this.countries = landData.countries || [];
-    this.provinces = landData.provinces || [];
-    this.provinceIndices = landData.provinceIndices || [];
-    this.tileCount = landData.cells.length;
+    const dv = new DataView(gridBuf);
+    const count = dv.getUint32(8, true);
+    let off = 16;
+    off += count * 2; // skip latI16
+    off += count * 2; // skip lngI16
+    const countryIndices = new Uint16Array(gridBuf, off, count); off += count * 2;
+    const provinceIndices = new Uint16Array(gridBuf, off, count); off += count * 2;
+
+    this.countries = meta.countries || [];
+    this.provinces = meta.provinces || [];
+    // Copy compact typed arrays out of gridBuf so gridBuf can be GC'd immediately
+    const cIdxCopy = new Uint16Array(countryIndices);
+    const pIdxCopy = new Uint16Array(provinceIndices);
+    this.provinceIndices = pIdxCopy;
+    this.tileCount = count;
     this.countryCount = this.countries.length;
     this.quizBank = Array.isArray(quizBank) ? quizBank : [];
     this.formableAtlasById = new Map((atlasData?.formables ?? []).map((f) => [f.id, f]));
-    this.formableTileSets = buildFormableTileSets(landData);
+    this.formableTileSets = buildFormableTileSets({
+      tileCount: count,
+      countries: this.countries,
+      provinces: this.provinces,
+      countryIndices: cIdxCopy,
+      provinceIndices: pIdxCopy,
+    });
 
-    this.board = new Uint16Array(this.tileCount);
-    this.shields = new Uint8Array(this.tileCount);
+    this.board = new Uint16Array(count);
+    this.shields = new Uint8Array(count);
     this.counts = new Int32Array(this.countryCount + 1);
     this.provTiles = Array.from({ length: this.provinces.length }, () => []);
     this.provCounts = Array.from({ length: this.provinces.length }, () => new Map());
     this.provOwner = new Int32Array(this.provinces.length);
     this.provCooldownUntil = new Float64Array(this.provinces.length);
 
-    for (let i = 0; i < this.tileCount; i++) {
-      const pi = this.provinceIndices[i];
-      if (pi !== undefined && pi < this.provTiles.length) this.provTiles[pi].push(i);
+    for (let i = 0; i < count; i++) {
+      const pi = pIdxCopy[i];
+      if (pi < this.provTiles.length) this.provTiles[pi].push(i);
     }
 
-    // Restore persisted board, shields, and active formations from SQLite.
     this._loadStateFromSql();
     this._rebuildCounts();
     this.initialized = true;
@@ -328,15 +379,15 @@ export class HexglobeRoom extends DurableObject {
   _loadStateFromSql() {
     try {
       const rows = this.sql.exec('SELECT key, value FROM world_state').toArray();
-      for (const row of rows) {
-        if (row.key === 'owners_rle') decodeUint16RleInto(row.value, this.board);
-        else if (row.key === 'shields_rle') decodeUint16RleInto(row.value, this.shields);
-        else if (row.key === 'formations') {
-          const parsed = JSON.parse(row.value);
-          this.activeFormations.clear();
-          for (const [k, v] of Object.entries(parsed || {})) {
-            this.activeFormations.set(Number(k), v);
-          }
+      const map = new Map(rows.map((r) => [r.key, r.value]));
+      if (Number(map.get('grid_tile_count')) !== this.tileCount) return;
+      if (map.has('owners_rle_v6')) decodeUint16RleInto(map.get('owners_rle_v6'), this.board);
+      if (map.has('shields_rle_v6')) decodeUint16RleInto(map.get('shields_rle_v6'), this.shields);
+      if (map.has('formations_v6')) {
+        const parsed = JSON.parse(map.get('formations_v6'));
+        this.activeFormations.clear();
+        for (const [k, v] of Object.entries(parsed || {})) {
+          this.activeFormations.set(Number(k), v);
         }
       }
     } catch { /* fresh DB */ }
@@ -353,17 +404,22 @@ export class HexglobeRoom extends DurableObject {
 
       this.sql.exec(
         'INSERT INTO world_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
-        'owners_rle',
+        'grid_tile_count',
+        String(this.tileCount),
+      );
+      this.sql.exec(
+        'INSERT INTO world_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        'owners_rle_v6',
         ownersRle,
       );
       this.sql.exec(
         'INSERT INTO world_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
-        'shields_rle',
+        'shields_rle_v6',
         shieldsRle,
       );
       this.sql.exec(
         'INSERT INTO world_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
-        'formations',
+        'formations_v6',
         formationsJson,
       );
       this.dirty = false;
@@ -381,7 +437,7 @@ export class HexglobeRoom extends DurableObject {
         this.counts[c]++;
         this.totalClaimed++;
         const pi = this.provinceIndices[i];
-        if (pi !== undefined && pi < this.provCounts.length) {
+        if (pi < this.provCounts.length) {
           const m = this.provCounts[pi];
           m.set(c, (m.get(c) ?? 0) + 1);
         }
@@ -397,6 +453,21 @@ export class HexglobeRoom extends DurableObject {
         if (cnt === this.provTiles[p].length) this.provOwner[p] = cid;
       }
     }
+  }
+
+  _openSockets() {
+    return this.ctx.getWebSockets().filter((ws) => ws.readyState === 1);
+  }
+
+  _hasDuplicateSession(identity, excludeWs = null) {
+    for (const ws of this._openSockets()) {
+      if (ws === excludeWs) continue;
+      let att = null;
+      try { att = ws.deserializeAttachment(); } catch { att = null; }
+      if (!att || att.rejected) continue;
+      if (identitiesConflict(att, identity)) return true;
+    }
+    return false;
   }
 
   // -------------------------------------------------------------------------
@@ -455,6 +526,23 @@ export class HexglobeRoom extends DurableObject {
     return rows[0] ?? null;
   }
 
+  async _verifyToken(token) {
+    if (!token || typeof token !== 'string') return null;
+    const local = this._getUserByToken(token);
+    if (local) return local;
+    try {
+      const authStub = this.env.HEXGLOBE_ROOM.get(this.env.HEXGLOBE_ROOM.idFromName('global-globe'));
+      const res = await authStub.fetch('https://auth.local/api/auth/me', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.ok && data.username) return { username: data.username };
+      }
+    } catch { /* ignore */ }
+    return null;
+  }
+
   _createSessionToken(userLower) {
     const token = randomHex(24);
     this.sql.exec(
@@ -467,14 +555,28 @@ export class HexglobeRoom extends DurableObject {
   }
 
   // -------------------------------------------------------------------------
-  // Broadcast & Leaderboard Helpers
+  // Broadcast & Leaderboard Helpers (Hibernation-safe)
   // -------------------------------------------------------------------------
   _broadcast(payload, exclude = null) {
     const raw = JSON.stringify(payload);
-    for (const [sock] of this.clients.entries()) {
-      if (sock === exclude) continue;
-      try { sock.send(raw); } catch { /* closed */ }
+    for (const ws of this._openSockets()) {
+      if (ws === exclude) continue;
+      let att = null;
+      try { att = ws.deserializeAttachment(); } catch { /* ignore */ }
+      if (att?.rejected) continue;
+      try { ws.send(raw); } catch { /* closed */ }
     }
+  }
+
+  _onlineCount() {
+    let count = 0;
+    for (const ws of this._openSockets()) {
+      try {
+        const att = ws.deserializeAttachment();
+        if (att && !att.rejected) count++;
+      } catch { /* ignore */ }
+    }
+    return count;
   }
 
   _topLeaderboard(limit = 5) {
@@ -499,7 +601,7 @@ export class HexglobeRoom extends DurableObject {
   _broadcastPresence() {
     this._broadcast({
       t: 'presence',
-      online: this.clients.size,
+      online: this._onlineCount(),
       top: this._topLeaderboard(5),
       contributors: this._topContributors(8),
     });
@@ -548,7 +650,7 @@ export class HexglobeRoom extends DurableObject {
       this.dirty = true;
 
       const pi = this.provinceIndices[i];
-      if (pi !== undefined && pi < this.provCounts.length) {
+      if (pi < this.provCounts.length) {
         const m = this.provCounts[pi];
         if (prev > 0) {
           const pc = (m.get(prev) ?? 1) - 1;
@@ -565,7 +667,7 @@ export class HexglobeRoom extends DurableObject {
             if (now >= this.provCooldownUntil[pi]) {
               this.provCooldownUntil[pi] = now + PROVINCE_COOLDOWN_MS;
               const pDef = this.provinces[pi];
-              const bonusTokens = Math.max(8, Math.min(45, Math.round(tiles.length * (pDef?.avgValue ?? 1) * 0.65)));
+              const bonusTokens = Math.max(8, Math.min(45, Math.round(tiles.length * (pDef?.avgValue ?? 1) * 0.45)));
               for (const ti of tiles) {
                 if (this.board[ti] === c && this.shields[ti] < MAX_TILE_SHIELDS) {
                   this.shields[ti] = Math.min(MAX_TILE_SHIELDS, this.shields[ti] + 2);
@@ -613,13 +715,13 @@ export class HexglobeRoom extends DurableObject {
   }
 
   // -------------------------------------------------------------------------
-  // Durable Object Alarm: Periodic SQLite Flush & Shield Supply Drops
+  // Alarm
   // -------------------------------------------------------------------------
   async alarm() {
     await this.ensureInitialized();
     this._runShieldSupplyDrop();
     this._saveStateToSql(false);
-    if (this.clients.size > 0) {
+    if (this._onlineCount() > 0) {
       this._broadcastPresence();
       await this.ctx.storage.setAlarm(Date.now() + SAVE_SHIELD_INTERVAL_MS);
     }
@@ -740,7 +842,7 @@ export class HexglobeRoom extends DurableObject {
   }
 
   // -------------------------------------------------------------------------
-  // Durable Object Fetch Handler (HTTP + WebSocket Upgrade)
+  // HTTP & WebSocket Upgrade Fetch Handler
   // -------------------------------------------------------------------------
   async fetch(request) {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -748,13 +850,17 @@ export class HexglobeRoom extends DurableObject {
     await this.ensureInitialized();
     const url = new URL(request.url);
     const { pathname } = url;
-    const ip = getClientIp(request);
+    const identity = extractClientIdentity(request);
+
+    if (pathname === '/api/ip-probe') {
+      return jsonResponse({ ok: true, ip: identity.ip, subnet: identity.subnet, ipv4: identity.ipv4 });
+    }
 
     if (pathname === '/status' || pathname === '/health') {
       return jsonResponse({
         ok: true,
         runtime: 'cloudflare-worker',
-        online: this.clients.size,
+        online: this._onlineCount(),
         totalClaimed: this.totalClaimed,
         tileCount: this.tileCount,
         countries: this.countryCount,
@@ -769,7 +875,7 @@ export class HexglobeRoom extends DurableObject {
     }
 
     if (pathname.startsWith('/api/auth/')) {
-      const vpn = await this._checkVpnOrProxy(request, ip);
+      const vpn = await this._checkVpnOrProxy(request, identity.ip);
       if (vpn.blocked) return jsonResponse({ ok: false, error: vpn.reason }, 403);
 
       if (request.method === 'POST' && pathname === '/api/auth/register') {
@@ -842,55 +948,71 @@ export class HexglobeRoom extends DurableObject {
       if (request.headers.get('Upgrade') !== 'websocket') {
         return new Response('Expected WebSocket upgrade', { status: 426 });
       }
-      return this._handleWebSocket(request, ip);
+      return this._handleWebSocket(request, identity);
     }
 
     return new Response('Not found', { status: 404 });
   }
 
-  async _handleWebSocket(request, ip) {
+  async _handleWebSocket(request, identity) {
+    // 1. Check active sockets from Hibernation runtime BEFORE accepting a new session
+    const duplicate = this._hasDuplicateSession(identity);
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
-    server.accept();
 
-    // 1. Single-session IP lock
-    if (this.activeIpSessions.has(ip)) {
-      server.send(JSON.stringify({
-        t: 'blocked',
-        code: 'ip_limit',
-        message: 'Only 1 browser/session allowed per IP',
-      }));
-      server.close(4002, 'Only 1 browser/session allowed per IP');
-      return new Response(null, { status: 101, webSocket: client });
-    }
-    this.activeIpSessions.set(ip, server);
-
-    // 2. VPN / Proxy / Datacenter ASN blocker (127.0.0.1 / ::1 exempt)
-    const vpn = await this._checkVpnOrProxy(request, ip);
-    if (vpn.blocked) {
-      if (this.activeIpSessions.get(ip) === server) this.activeIpSessions.delete(ip);
+    if (duplicate) {
+      this.ctx.acceptWebSocket(server);
+      server.serializeAttachment({ rejected: true, connectedAt: Date.now() });
       try {
-        server.send(JSON.stringify({ t: 'blocked', code: 'vpn_blocked', message: vpn.reason }));
-        server.close(4003, vpn.reason);
+        server.send(JSON.stringify({ t: 'blocked', code: 'IP_LIMIT_EXCEEDED', message: DUP_IP_MSG }));
+        server.close(4003, 'IP_LIMIT_EXCEEDED');
       } catch { /* ignore */ }
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    const clientId = `p${this.nextClientId++}`;
+    // 2. VPN / Proxy / Datacenter ASN check (127.0.0.1 / ::1 exempt)
+    const vpn = await this._checkVpnOrProxy(request, identity.ip);
+    if (vpn.blocked) {
+      this.ctx.acceptWebSocket(server);
+      server.serializeAttachment({ rejected: true, connectedAt: Date.now() });
+      try {
+        server.send(JSON.stringify({ t: 'blocked', code: 'vpn_blocked', message: vpn.reason }));
+        server.close(4004, vpn.reason);
+      } catch { /* ignore */ }
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    // Re-check after async VPN fetch to close any race window between simultaneous tabs
+    if (this._hasDuplicateSession(identity)) {
+      this.ctx.acceptWebSocket(server);
+      server.serializeAttachment({ rejected: true, connectedAt: Date.now() });
+      try {
+        server.send(JSON.stringify({ t: 'blocked', code: 'IP_LIMIT_EXCEEDED', message: DUP_IP_MSG }));
+        server.close(4003, 'IP_LIMIT_EXCEEDED');
+      } catch { /* ignore */ }
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    const clientId = `p${this.nextClientId++}_${Math.floor(Math.random() * 1000)}`;
     const defaultGuest = `guest_${Math.floor(10000 + Math.random() * 90000)}`;
     const meta = {
       id: clientId,
-      ip,
+      ip: identity.ip,
+      subnet: identity.subnet,
+      ipv4: identity.ipv4,
+      connectedAt: Date.now(),
       isGuest: true,
       username: defaultGuest,
       maxTroops: GUEST_MAX_TROOPS,
       troops: GUEST_MAX_TROOPS,
       lastTroopAt: Date.now(),
       lastChatAt: 0,
-      timestamps: [],
+      rejected: false,
     };
-    this.clients.set(server, meta);
+
+    this.ctx.acceptWebSocket(server);
+    server.serializeAttachment(meta);
 
     const formationsObj = {};
     for (const [cid, fm] of this.activeFormations.entries()) formationsObj[cid] = fm;
@@ -901,7 +1023,7 @@ export class HexglobeRoom extends DurableObject {
       shieldsRle: encodeUint16Rle(this.shields),
       activeFormations: formationsObj,
       contributors: this._topContributors(8),
-      online: this.clients.size,
+      online: this._onlineCount(),
       totalClaimed: this.totalClaimed,
     }));
 
@@ -930,34 +1052,31 @@ export class HexglobeRoom extends DurableObject {
     this._broadcastPresence();
     void this._ensureAlarmScheduled();
 
-    const cleanup = () => {
-      if (this.activeIpSessions.get(ip) === server) this.activeIpSessions.delete(ip);
-      if (this.activeMega) this.activeMega.participants.delete(meta.id);
-      this.clients.delete(server);
-      this._saveStateToSql(false);
-      this._broadcastPresence();
-    };
-
-    server.addEventListener('message', (event) => this._handleMessage(server, meta, String(event.data)));
-    server.addEventListener('close', cleanup);
-    server.addEventListener('error', cleanup);
-
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  _handleMessage(socket, meta, raw) {
-    let msg;
-    try { msg = JSON.parse(raw); } catch { return; }
+  // -------------------------------------------------------------------------
+  // WebSocket Hibernation Handlers (Survive DO Sleep!)
+  // -------------------------------------------------------------------------
+  async webSocketMessage(socket, message) {
+    await this.ensureInitialized();
+    const meta = socket.deserializeAttachment();
+    if (!meta || meta.rejected) return;
 
+    let msg;
+    try { msg = JSON.parse(String(message)); } catch { return; }
+
+    let metaDirty = false;
     const rechargeTroops = () => {
       const now = Date.now();
       const dt = Math.max(0, (now - meta.lastTroopAt) / 1000);
       meta.lastTroopAt = now;
       meta.troops = Math.min(meta.maxTroops, meta.troops + dt * 1.35);
+      metaDirty = true;
     };
 
     if (msg.t === 'auth') {
-      const user = this._getUserByToken(msg.token);
+      const user = await this._verifyToken(msg.token);
       if (user) {
         meta.isGuest = false;
         meta.username = user.username;
@@ -970,79 +1089,80 @@ export class HexglobeRoom extends DurableObject {
         meta.maxTroops = GUEST_MAX_TROOPS;
         meta.troops = Math.min(meta.troops, GUEST_MAX_TROOPS);
       }
+      metaDirty = true;
       socket.send(JSON.stringify({
         t: 'auth_state',
         isGuest: meta.isGuest,
         username: meta.username,
         maxTroops: meta.maxTroops,
       }));
-      return;
-    }
-
-    if (msg.t === 'claim') {
+    } else if (msg.t === 'claim') {
       const i = msg.i | 0;
       const c = msg.c | 0;
-      if (i < 0 || i >= this.tileCount || c < 1 || c > this.countryCount) return;
-      const now = Date.now();
-      while (meta.timestamps.length && now - meta.timestamps[0] > RATE_LIMIT_WINDOW_MS) meta.timestamps.shift();
-      if (meta.timestamps.length >= RATE_LIMIT_MAX) return;
-      meta.timestamps.push(now);
-
-      rechargeTroops();
-      if (meta.troops < 1) return;
-      meta.troops = Math.max(0, meta.troops - 1);
-
-      const res = this._hitOrClaimTile(i, c);
-      if (res.kind === 'claimed') this._broadcast({ t: 'claim', i, c }, socket);
-      else if (res.kind === 'shield_hit') this._broadcast({ t: 'shield_hit', i, shields: res.remaining, c });
+      if (i >= 0 && i < this.tileCount && c >= 1 && c <= this.countryCount) {
+        const now = Date.now();
+        let arr = this.rateWindows.get(meta.id);
+        if (!arr) { arr = []; this.rateWindows.set(meta.id, arr); }
+        while (arr.length && now - arr[0] > RATE_LIMIT_WINDOW_MS) arr.shift();
+        if (arr.length < RATE_LIMIT_MAX) {
+          arr.push(now);
+          rechargeTroops();
+          if (meta.troops >= 1) {
+            meta.troops = Math.max(0, meta.troops - 1);
+            const res = this._hitOrClaimTile(i, c);
+            if (res.kind === 'claimed') this._broadcast({ t: 'claim', i, c }, socket);
+            else if (res.kind === 'shield_hit') this._broadcast({ t: 'shield_hit', i, shields: res.remaining, c });
+          }
+        }
+      }
     } else if (msg.t === 'form_empire') {
       const cid = msg.countryId | 0;
       const formableId = String(msg.formableId || '');
       const def = FORMABLE_BY_ID.get(formableId);
       const country = this.countries[cid - 1];
-      if (!def || !country) return;
-      if (!isAllowedStart(def, country.id) && !isAllowedStart(def, country.code)) return;
-      const cdKey = `${cid}:${def.id}`;
-      if ((this.formationCooldowns.get(cdKey) ?? 0) > Date.now()) {
-        socket.send(JSON.stringify({ t: 'formation_error', message: 'Empire is still on collapse cooldown.' }));
-        return;
+      if (def && country && (isAllowedStart(def, country.id) || isAllowedStart(def, country.code))) {
+        const cdKey = `${cid}:${def.id}`;
+        if ((this.formationCooldowns.get(cdKey) ?? 0) > Date.now()) {
+          socket.send(JSON.stringify({ t: 'formation_error', message: 'Empire is still on collapse cooldown.' }));
+        } else {
+          const ev = evaluateFormableProgress(def, this.formableTileSets.get(def.id), cid, this.board);
+          if (!ev.eligible) {
+            socket.send(JSON.stringify({ t: 'formation_error', message: `Requirements not met (${ev.progressLabel}).` }));
+          } else {
+            const atlasMeta = this.formableAtlasById.get(def.id);
+            const record = {
+              formableId: def.id,
+              name: def.name,
+              color: def.color,
+              atlasIndex: atlasMeta?.atlasIndex ?? country.atlasIndex,
+              formedAt: Date.now(),
+              controlledKeys: ev.controlledKeys,
+            };
+            this.activeFormations.set(cid, record);
+            this.dirty = true;
+            this._saveStateToSql(true);
+            this._broadcast({ t: 'formation_formed', countryId: cid, ...record, byName: meta.username });
+          }
+        }
       }
-      const ev = evaluateFormableProgress(def, this.formableTileSets.get(def.id), cid, this.board);
-      if (!ev.eligible) {
-        socket.send(JSON.stringify({ t: 'formation_error', message: `Requirements not met (${ev.progressLabel}).` }));
-        return;
-      }
-      const atlasMeta = this.formableAtlasById.get(def.id);
-      const record = {
-        formableId: def.id,
-        name: def.name,
-        color: def.color,
-        atlasIndex: atlasMeta?.atlasIndex ?? country.atlasIndex,
-        formedAt: Date.now(),
-        controlledKeys: ev.controlledKeys,
-      };
-      this.activeFormations.set(cid, record);
-      this.dirty = true;
-      this._saveStateToSql(true);
-      this._broadcast({ t: 'formation_formed', countryId: cid, ...record, byName: meta.username });
     } else if (msg.t === 'ability_bomb') {
       const target = msg.target | 0;
       const c = msg.c | 0;
       const tiles = Array.isArray(msg.tiles) ? msg.tiles.slice(0, 20).map((x) => x | 0) : [];
-      if (c < 1 || c > this.countryCount || target < 0 || target >= this.tileCount) return;
-      const claimed = [];
-      const shieldHits = [];
-      for (const idx of tiles) {
-        const res = this._hitOrClaimTile(idx, c);
-        if (res.kind === 'claimed') claimed.push(idx);
-        else if (res.kind === 'shield_hit') shieldHits.push([idx, res.remaining]);
+      if (c >= 1 && c <= this.countryCount && target >= 0 && target < this.tileCount) {
+        const claimed = [];
+        const shieldHits = [];
+        for (const idx of tiles) {
+          const res = this._hitOrClaimTile(idx, c);
+          if (res.kind === 'claimed') claimed.push(idx);
+          else if (res.kind === 'shield_hit') shieldHits.push([idx, res.remaining]);
+        }
+        this._broadcast({ t: 'ability_bomb', target, claimed, shieldHits, c });
       }
-      this._broadcast({ t: 'ability_bomb', target, claimed, shieldHits, c });
     } else if (msg.t === 'ability_shield') {
       const i = msg.i | 0;
       const c = msg.c | 0;
-      if (i < 0 || i >= this.tileCount || c < 1 || c > this.countryCount) return;
-      if (this.board[i] === c && this.shields[i] < MAX_TILE_SHIELDS) {
+      if (i >= 0 && i < this.tileCount && c >= 1 && c <= this.countryCount && this.board[i] === c && this.shields[i] < MAX_TILE_SHIELDS) {
         this.shields[i]++;
         this.dirty = true;
         this._broadcast({ t: 'ability_shield', i, shields: this.shields[i], c });
@@ -1050,38 +1170,42 @@ export class HexglobeRoom extends DurableObject {
     } else if (msg.t === 'ability_spear') {
       const c = msg.c | 0;
       const tiles = Array.isArray(msg.tiles) ? msg.tiles.slice(0, 6).map((x) => x | 0) : [];
-      if (c < 1 || c > this.countryCount) return;
-      const claimed = [];
-      const shieldHits = [];
-      for (const idx of tiles) {
-        const res = this._hitOrClaimTile(idx, c);
-        if (res.kind === 'claimed') claimed.push(idx);
-        else if (res.kind === 'shield_hit') shieldHits.push([idx, res.remaining]);
+      if (c >= 1 && c <= this.countryCount) {
+        const claimed = [];
+        const shieldHits = [];
+        for (const idx of tiles) {
+          const res = this._hitOrClaimTile(idx, c);
+          if (res.kind === 'claimed') claimed.push(idx);
+          else if (res.kind === 'shield_hit') shieldHits.push([idx, res.remaining]);
+        }
+        this._broadcast({ t: 'ability_spear', claimed, shieldHits, c });
       }
-      this._broadcast({ t: 'ability_spear', claimed, shieldHits, c });
     } else if (msg.t === 'chat_send') {
       if (meta.isGuest) {
         socket.send(JSON.stringify({
           t: 'chat_error',
           message: 'Create a free account to unlock chat & remove the 40-troop limit',
         }));
-        return;
+      } else {
+        const now = Date.now();
+        if (now - meta.lastChatAt >= CHAT_COOLDOWN_MS) {
+          const text = String(msg.text ?? '').replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 200);
+          if (text) {
+            meta.lastChatAt = now;
+            metaDirty = true;
+            const entry = {
+              id: `m${this.chatSeq++}`,
+              countryId: Math.max(1, Math.min(this.countryCount, Number(msg.countryId) || 1)),
+              name: meta.username,
+              text,
+              at: now,
+            };
+            this.chatHistory.push(entry);
+            if (this.chatHistory.length > CHAT_MAX_HISTORY) this.chatHistory.shift();
+            this._broadcast({ t: 'chat_message', ...entry });
+          }
+        }
       }
-      const now = Date.now();
-      if (now - meta.lastChatAt < CHAT_COOLDOWN_MS) return;
-      const text = String(msg.text ?? '').replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 200);
-      if (!text) return;
-      meta.lastChatAt = now;
-      const entry = {
-        id: `m${this.chatSeq++}`,
-        countryId: Math.max(1, Math.min(this.countryCount, Number(msg.countryId) || 1)),
-        name: meta.username,
-        text,
-        at: now,
-      };
-      this.chatHistory.push(entry);
-      if (this.chatHistory.length > CHAT_MAX_HISTORY) this.chatHistory.shift();
-      this._broadcast({ t: 'chat_message', ...entry });
     } else if (msg.t === 'trigger_mega_quiz') {
       this._startMegaQuiz(msg.countdownMs, msg.questionMs);
     } else if (msg.t === 'mega_join' && this.activeMega && msg.eventId === this.activeMega.eventId) {
@@ -1110,7 +1234,26 @@ export class HexglobeRoom extends DurableObject {
         }));
       }
     } else if (msg.t === 'ping') {
-      socket.send(JSON.stringify({ t: 'pong', online: this.clients.size }));
+      socket.send(JSON.stringify({ t: 'pong', online: this._onlineCount() }));
     }
+
+    if (metaDirty) {
+      try { socket.serializeAttachment(meta); } catch { /* ignore */ }
+    }
+  }
+
+  async webSocketClose(socket) {
+    await this.ensureInitialized();
+    const meta = socket.deserializeAttachment();
+    if (meta && !meta.rejected) {
+      this.rateWindows.delete(meta.id);
+      if (this.activeMega) this.activeMega.participants.delete(meta.id);
+      this._saveStateToSql(false);
+      this._broadcastPresence();
+    }
+  }
+
+  async webSocketError(socket) {
+    await this.webSocketClose(socket);
   }
 }

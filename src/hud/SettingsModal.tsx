@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { sound } from '../audio/soundEngine';
-import { musicStore, warMusic } from '../audio/warMusic';
+import { MUSIC_TRACKS, musicStore, warMusic } from '../audio/warMusic';
 import { THEMES } from '../game/cosmetics';
 import { detectDeviceProfile } from '../game/deviceDetect';
 import type { GameController } from '../game/GameController';
@@ -22,6 +22,7 @@ export function SettingsModal({ game }: { game: GameController }) {
   const [tab, setTab] = useState<Tab>('performance');
   const s = useStore(settingsStore, (st) => st);
   const theme = useStore(profileStore, (p) => p.theme);
+  const sfxMuted = useStore(profileStore, (p) => p.muted);
   const music = useStore(musicStore, (m) => m);
   const dev = detectDeviceProfile();
 
@@ -188,10 +189,29 @@ export function SettingsModal({ game }: { game: GameController }) {
           {tab === 'audio' && (
             <>
               <ToggleRow label="War Instrumental Music" checked={music.enabled} onChange={(v) => warMusic.setEnabled(v)} />
+              <div>
+                <div className="mb-1.5 text-[11px] font-medium text-white/60">Soundtrack ({MUSIC_TRACKS.length} Tracks)</div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {MUSIC_TRACKS.map((tr, i) => (
+                    <button
+                      key={tr.id}
+                      onClick={() => { sound.tick(); warMusic.selectTrack(i); }}
+                      className={`rounded-lg border px-2 py-1.5 text-left text-[11px] font-medium transition-colors ${
+                        music.trackIndex % MUSIC_TRACKS.length === i
+                          ? 'border-amber-400/50 bg-amber-500/20 text-amber-100'
+                          : 'border-white/10 bg-white/[0.03] text-white/65 hover:bg-white/[0.08]'
+                      }`}
+                    >
+                      {tr.title}
+                    </button>
+                  ))}
+                </div>
+              </div>
               <SliderRow label="Music Volume" value={music.volume} min={0} max={1} step={0.05} format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => warMusic.setVolume(v)} />
+              <ToggleRow label="Battle & UI SFX" checked={!sfxMuted} onChange={() => game.toggleMute()} />
               <SliderRow label="SFX Master Volume" value={s.masterVolume} min={0} max={1} step={0.05} format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => { settingsStore.set({ masterVolume: v }); sound.setVolume(v); }} />
               <ToggleRow label="Tap SFX" checked={s.tapSfx} onChange={(v) => settingsStore.set({ tapSfx: v })} />
-              <ToggleRow label="Quest & Empire Chimes" checked={s.questChime} onChange={(v) => settingsStore.set({ questChime: v })} />
+              <ToggleRow label="Quest, Quiz & Empire Chimes" checked={s.questChime} onChange={(v) => settingsStore.set({ questChime: v })} />
             </>
           )}
         </div>

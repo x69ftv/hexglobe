@@ -27,7 +27,8 @@ import {
 
 const serverDir = dirname(fileURLToPath(import.meta.url));
 const root = resolve(serverDir, '..');
-const landPath = resolve(root, 'public/data/land-hexes.json');
+const metaPath = resolve(root, 'public/data/world-meta.json');
+const gridPath = resolve(root, 'public/data/world-grid.bin');
 const atlasPath = resolve(root, 'public/data/flag-atlas.json');
 const quizPath = resolve(root, 'public/data/quiz-questions.json');
 const distDir = resolve(root, 'dist');
@@ -83,19 +84,31 @@ function encodeUint16Rle(arr) {
 }
 
 // ---------------------------------------------------------------------------
-// Load Static World Data & Formable Tile Sets
+// Load Static Binary World Data & Formable Tile Sets
 // ---------------------------------------------------------------------------
-const landData = JSON.parse(readFileSync(landPath, 'utf8'));
+const worldMeta = JSON.parse(readFileSync(metaPath, 'utf8'));
+const gridRaw = readFileSync(gridPath);
+const gridBuf = gridRaw.buffer.slice(gridRaw.byteOffset, gridRaw.byteOffset + gridRaw.byteLength);
+const gridDv = new DataView(gridBuf);
+const tileCount = gridDv.getUint32(8, true);
+let gridOff = 16 + tileCount * 4;
+const countryIndices = new Uint16Array(gridBuf, gridOff, tileCount); gridOff += tileCount * 2;
+const provinceIndices = new Uint16Array(gridBuf, gridOff, tileCount);
+
 const atlasData = existsSync(atlasPath) ? JSON.parse(readFileSync(atlasPath, 'utf8')) : { formables: [] };
 const quizBank = existsSync(quizPath) ? JSON.parse(readFileSync(quizPath, 'utf8')) : [];
 const formableAtlasById = new Map((atlasData.formables ?? []).map((f) => [f.id, f]));
 
-const tileCount = landData.cells.length;
-const countryCount = landData.countries.length;
-const countries = landData.countries;
-const provinces = landData.provinces ?? [];
-const provinceIndices = landData.provinceIndices ?? [];
-const formableTileSets = buildFormableTileSets(landData);
+const countries = worldMeta.countries;
+const countryCount = countries.length;
+const provinces = worldMeta.provinces ?? [];
+const formableTileSets = buildFormableTileSets({
+  tileCount,
+  countries,
+  provinces,
+  countryIndices,
+  provinceIndices,
+});
 
 const board = new Uint16Array(tileCount);
 const shields = new Uint8Array(tileCount);
@@ -492,6 +505,11 @@ const server = http.createServer(async (req, res) => {
   const pathname = (req.url || '/').split('?')[0];
   const ip = getClientIp(req);
 
+  if (pathname === '/api/ip-probe') {
+    sendJson(res, 200, { ok: true, ip });
+    return;
+  }
+
   if (pathname === '/status' || pathname === '/health') {
     sendJson(res, 200, {
       ok: true,
@@ -710,10 +728,10 @@ wss.on('connection', async (socket, req) => {
   if (existing && existing.readyState === WebSocket.OPEN) {
     socket.send(JSON.stringify({
       t: 'blocked',
-      code: 'ip_limit',
-      message: 'Only 1 browser/session allowed per IP',
+      code: 'IP_LIMIT_EXCEEDED',
+      message: 'Duplicate Session Blocked: Only 1 browser per IP is allowed.',
     }));
-    socket.close(4002, 'Only 1 browser/session allowed per IP');
+    socket.close(4003, 'IP_LIMIT_EXCEEDED');
     return;
   }
 
@@ -726,7 +744,7 @@ wss.on('connection', async (socket, req) => {
     if (activeIpSessions.get(ip) === socket) activeIpSessions.delete(ip);
     if (socket.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify({ t: 'blocked', code: 'vpn_blocked', message: vpn.reason }));
-      socket.close(4003, vpn.reason);
+      socket.close(4004, vpn.reason);
     }
     return;
   }

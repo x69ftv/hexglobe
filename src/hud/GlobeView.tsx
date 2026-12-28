@@ -105,6 +105,10 @@ export function GlobeView({ game }: { game: GameController }) {
           shallow: hexToRgb(t.shallow),
           grid: hexToRgb(t.grid),
           land: hexToRgb(t.land),
+          borderOuter: hexToRgb(t.borderOuter),
+          borderInner: hexToRgb(t.borderInner),
+          borderProvince: hexToRgb(t.borderProvince),
+          oceanTint: t.oceanTint,
         });
       }
       if (p.bordersVisible !== lastBorders) {

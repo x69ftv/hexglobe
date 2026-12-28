@@ -32,7 +32,7 @@ export const QUESTS: QuestDef[] = [
     description: 'Connect 10 adjacent hexes',
     target: 10,
     metric: (p) => p.bestTerritory,
-    reward: { theme: 'aurora', label: 'Aurora atmosphere' },
+    reward: { theme: 'tactical-neon', label: 'Tactical Neon theme' },
   },
   {
     id: 'regions3',
@@ -40,7 +40,7 @@ export const QUESTS: QuestDef[] = [
     description: 'Capture land across 3 continents',
     target: 3,
     metric: (p) => p.regionsCaptured.length,
-    reward: { theme: 'ember', badge: 'globetrotter', label: 'Ember atmosphere · Globetrotter badge' },
+    reward: { theme: 'imperial-crimson', badge: 'globetrotter', label: 'Imperial Crimson theme · Globetrotter badge' },
   },
   {
     id: 'streak15',
@@ -64,7 +64,7 @@ export const QUESTS: QuestDef[] = [
     description: 'Claim 100 tiles',
     target: 100,
     metric: (p) => p.totalCaptures,
-    reward: { theme: 'glacier', badge: 'centurion', label: 'Glacier atmosphere · Centurion badge' },
+    reward: { theme: 'winter-campaign', badge: 'centurion', label: 'Winter Campaign theme · Centurion badge' },
   },
   {
     id: 'regions6',
@@ -72,7 +72,7 @@ export const QUESTS: QuestDef[] = [
     description: 'Capture land on 6 continents',
     target: 6,
     metric: (p) => p.regionsCaptured.length,
-    reward: { theme: 'solar', badge: 'cartographer', label: 'Solar atmosphere · Cartographer badge' },
+    reward: { theme: 'paradox-parchment', badge: 'cartographer', label: 'Paradox Parchment theme · Cartographer badge' },
   },
 ];
 

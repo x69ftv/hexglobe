@@ -1,13 +1,13 @@
 const D2R = Math.PI / 180;
 
-/** Exact 2.5× larger playable globe/map scale requested over the previous baseline. */
-export const MAP_SCALE = 2.5;
+/** 3× globe scale matched to the 3× denser (~250,000-tile) Goldberg hex world. */
+export const MAP_SCALE = 3.0;
 export const BASE_GLOBE_RADIUS = 2.0;
-export const GLOBE_RADIUS = BASE_GLOBE_RADIUS * MAP_SCALE; // 5.0
+export const GLOBE_RADIUS = BASE_GLOBE_RADIUS * MAP_SCALE; // 6.0
 
 /**
- * Single unified spherical projection across the ocean sphere, H3 hex prisms,
- * country/province border polylines, shield/quiz sprites, and raycast picker.
+ * Single unified spherical projection across the ocean sphere, instanced hex tiles,
+ * thick LineSegments2 borders, shield/quiz sprites, and raycast picker.
  * +Y is north, lng 0 faces +X, east is toward -Z (right-handed outside view).
  */
 export function latLngToVec3(
@@ -26,7 +26,6 @@ export function latLngToVec3(
   return out;
 }
 
-/** Convenience unit-sphere projection (radius = 1). */
 export function latLngToXYZ(lat: number, lng: number, out: number[] | Float32Array, o = 0): void {
   latLngToVec3(lat, lng, 1, out, o);
 }

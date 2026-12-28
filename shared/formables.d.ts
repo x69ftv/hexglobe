@@ -17,6 +17,7 @@ export type FormableCollapseRule =
 
 export interface FormableDef {
   id: string;
+  code?: string;
   name: string;
   category: string;
   color: string;
@@ -75,7 +76,8 @@ export function buildFormableTileSets(land: {
   provinces: Array<{ countryIdx: number; part?: string; lat?: number; lng?: number }>;
   countryIndices: Uint16Array | number[];
   provinceIndices: Uint16Array | number[];
-  cells: string[];
+  tileCount?: number;
+  cells?: string[];
 }): Map<string, FormableTileSet>;
 export function evaluateFormableProgress(
   formable: FormableDef,

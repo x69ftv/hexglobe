@@ -1,4 +1,4 @@
-import { gridDisk } from 'h3-js';
+import { getHexNeighbors } from './hexGrid';
 import {
   COLLAPSE_COOLDOWN_MS,
   FORMABLES,
@@ -44,7 +44,7 @@ import {
   type ShieldListener,
   type SnapshotListener,
 } from './GameStateAdapter';
-import { profileStore, sessionStore, type GlobalAlert, type Profile, type Toast } from './profile';
+import { profileStore, sessionStore, type GlobalAlert, type Profile, type Toast, type WarFeedEntry } from './profile';
 import { QuizController } from './QuizController';
 import { loadSinglePlayerSlot, saveSinglePlayerSlot, type Difficulty, type SaveSlotId } from './saveManager';
 import { settingsStore } from './settings';
@@ -80,6 +80,7 @@ let toastId = 1;
 let alertId = 1;
 let flySeq = 1;
 let localEventSeq = 1;
+let warFeedId = 1;
 
 export class GameController {
   readonly localAdapter: LocalGameStateAdapter;
@@ -242,6 +243,7 @@ export class GameController {
       );
     }
     this.addEventFeed(ev.countryId, fName, `secured ${ev.provinceName} (+${ev.bonusTokens} Tokens)`);
+    this.pushWarEvent('capture', `${fName} secured ${ev.provinceName}`, ev.countryId);
   }
 
   // ---------------------------------------------------------------------------
@@ -341,6 +343,7 @@ export class GameController {
       color: formation.color,
     });
     this.addEventFeed(cid, formation.name, `was proclaimed by ${byName}!`);
+    this.pushWarEvent('formation', `${formation.name} formed by ${byName}`, cid, formation.formableId);
   }
 
   private onFormationCollapsed(cid: number, formableId: string, empireName: string, originalName: string, cooldownUntil: number): void {
@@ -365,6 +368,7 @@ export class GameController {
       color: '#ef4444',
     });
     this.addEventFeed(cid, empireName, `collapsed back into ${originalName}!`);
+    this.pushWarEvent('collapse', `${empireName} collapsed → ${originalName}`, cid, formableId);
   }
 
   private checkLocalCollapse(cid: number): void {
@@ -398,6 +402,11 @@ export class GameController {
       chatMessages: [...s.chatMessages, msg].slice(-100),
       chatUnread: s.chatOpen ? 0 : s.chatUnread + 1,
     }));
+  }
+
+  pushWarEvent(kind: WarFeedEntry['kind'], text: string, countryId?: number, formableId?: string): void {
+    const entry: WarFeedEntry = { id: warFeedId++, kind, text, countryId, formableId, at: Date.now() };
+    sessionStore.set((s) => ({ warFeed: [entry, ...s.warFeed].slice(0, 40) }));
   }
 
   toggleChat(): void {
@@ -441,7 +450,7 @@ export class GameController {
       const cid = countryIdOf(fid);
       const owned = cid > 0 ? this.activeAdapter.countsByCountryId()[cid] : 0;
       const weightedValue = cid > 0 ? this.activeAdapter.valueByCountryId()[cid] : 0;
-      const share = owned / Math.max(1, this.land.cells.length);
+      const share = owned / Math.max(1, this.land.tileCount);
       const regen = computeRegenRate(share, e.regenLevel, now < s.overchargeUntil);
 
       const nextClicks = Math.min(maxClicks, s.clicks + regen.total * dt);
@@ -462,7 +471,7 @@ export class GameController {
     this.spShieldTimer = setInterval(() => {
       if (sessionStore.get().mode !== 'singleplayer') return;
       const shields = this.localAdapter.getShieldsArray();
-      const n = this.land.cells.length;
+      const n = this.land.tileCount;
       const claimed: number[] = [];
       for (let i = 0; i < n; i += 3) {
         if (this.localAdapter.countryIdOfTile(i) > 0 && shields[i] < MAX_TILE_SHIELDS) claimed.push(i);
@@ -525,7 +534,7 @@ export class GameController {
   }
 
   resumeSinglePlayer(slot: SaveSlotId): boolean {
-    const loaded = loadSinglePlayerSlot(slot, this.land.cells.length);
+    const loaded = loadSinglePlayerSlot(slot, this.land.tileCount);
     if (!loaded) return false;
     this.remoteAdapter.disconnect();
     this.attachAdapter(this.localAdapter);
@@ -555,7 +564,7 @@ export class GameController {
     const fid = profileStore.get().factionId;
     if (!fid) return false;
     const playerTiles = this.localAdapter.counts().get(fid) ?? 0;
-    const total = this.land.cells.length;
+    const total = this.land.tileCount;
     const now = Date.now();
     const ok = saveSinglePlayerSlot(
       {
@@ -769,6 +778,7 @@ export class GameController {
     if (outcome.hitShield) {
       sound.deflect();
       this.fx?.spawnSpark(tileIndex);
+      this.pushWarEvent('shield', `Shield deflected strike on ${this.land.provinces[this.land.provinceIndices[tileIndex]]?.name ?? 'tile'}`, countryIdOf(fid));
       return { factionId: fid, streak, captured: false, hitShield: true };
     }
     if (!outcome.event) return null;
@@ -790,14 +800,12 @@ export class GameController {
   }
 
   territorySize(start: number, fid: FactionId): number {
-    const { cells, index } = this.land;
     const seen = new Set<number>([start]);
     const queue = [start];
     while (queue.length && seen.size < TERRITORY_SCAN_CAP) {
       const cur = queue.pop()!;
-      for (const c of gridDisk(cells[cur], 1)) {
-        const j = index.get(c);
-        if (j === undefined || seen.has(j) || this.activeAdapter.ownerOf(j) !== fid) continue;
+      for (const j of getHexNeighbors(this.land, cur)) {
+        if (seen.has(j) || this.activeAdapter.ownerOf(j) !== fid) continue;
         seen.add(j);
         queue.push(j);
       }

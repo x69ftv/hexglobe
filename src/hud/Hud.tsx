@@ -25,6 +25,7 @@ import { SettingsModal } from './SettingsModal';
 import { ShopDrawer } from './ShopDrawer';
 import { Toasts } from './Toasts';
 import { TopControls } from './TopControls';
+import { WarTicker } from './WarTicker';
 
 /** Floating HUD layer: clean safe-area desktop & uncrowded mobile layout (>=70% center unobstructed). */
 export function Hud({ game }: { game: GameController }) {
@@ -58,7 +59,8 @@ export function Hud({ game }: { game: GameController }) {
             <AbilityDock game={game} />
             <FactionPill game={game} />
           </div>
-          <div className="safe-bottom safe-right hud-desktop absolute">
+          <div className="safe-bottom safe-right hud-desktop-flex absolute flex-col items-end gap-2">
+            <WarTicker />
             <HoverReadout game={game} />
           </div>
 

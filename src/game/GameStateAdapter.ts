@@ -73,7 +73,7 @@ export class LocalGameStateAdapter implements GameStateAdapter {
   private claimed = 0;
 
   constructor(readonly land: LandData) {
-    const n = land.cells.length;
+    const n = land.tileCount;
     const pCount = land.provinces.length;
     this.owners = new Uint16Array(n);
     this.shields = new Uint8Array(n);
@@ -289,7 +289,6 @@ export class LocalGameStateAdapter implements GameStateAdapter {
 
     return {
       tileIndex,
-      cell: this.land.cells[tileIndex],
       factionId: f.id,
       countryId: cid,
       previous: prevCid > 0 ? factionByCountryId(prevCid)?.id ?? null : null,

@@ -44,16 +44,16 @@ export const DEFAULT_PROFILE: Profile = {
   questsNotified: [],
   questsClaimed: [],
   ripples: ['ring'],
-  themes: ['abyss'],
+  themes: ['orbital-dark'],
   badges: [],
   ripple: 'ring',
-  theme: 'abyss',
+  theme: 'orbital-dark',
   muted: false,
   botsEnabled: true,
   bordersVisible: true,
 };
 
-export const profileStore = createStore<Profile>(DEFAULT_PROFILE, { persistKey: 'hexglobe.profile.v3' });
+export const profileStore = createStore<Profile>(DEFAULT_PROFILE, { persistKey: 'hexglobe.profile.v4' });
 
 export interface Toast {
   id: number;
@@ -61,6 +61,15 @@ export interface Toast {
   body: string;
   color?: string;
   kind?: 'default' | 'province' | 'shield' | 'formation' | 'collapse' | 'auth';
+}
+
+export interface WarFeedEntry {
+  id: number;
+  kind: 'capture' | 'shield' | 'formation' | 'collapse' | 'quiz';
+  text: string;
+  countryId?: number;
+  formableId?: string;
+  at: number;
 }
 
 export interface GlobalAlert {
@@ -183,6 +192,8 @@ export interface Session {
   leaderboardExpanded: boolean;
   fps: number;
   toasts: Toast[];
+  warFeed: WarFeedEntry[];
+  warTickerOpen: boolean;
   globalAlert: GlobalAlert | null;
   flyTarget: FlyTarget | null;
 }
@@ -226,6 +237,8 @@ export const sessionStore = createStore<Session>({
   leaderboardExpanded: false,
   fps: 60,
   toasts: [],
+  warFeed: [],
+  warTickerOpen: false,
   globalAlert: null,
   flyTarget: null,
 });

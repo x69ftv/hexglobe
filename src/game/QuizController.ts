@@ -108,6 +108,7 @@ export class QuizController {
     if (!this.bank.length) return;
     const q = this.bank[(Math.random() * this.bank.length) | 0];
     const province = this.pickQuizProvince(q.flagCode);
+    sound.quizPing();
     sessionStore.set({
       soloQuiz: {
         phase: 'ready',
@@ -203,6 +204,7 @@ export class QuizController {
         { id: 'ai4', name: 'Mateo', countryId: 32, score: 0, skill: 0.58 },
       ],
     };
+    sound.quizPing();
     sessionStore.set({
       megaQuiz: {
         phase: 'countdown',
@@ -328,6 +330,7 @@ export class QuizController {
   private handleServerMega(msg: MegaEventMsg): void {
     const cur = sessionStore.get().megaQuiz;
     if (msg.t === 'mega_countdown') {
+      sound.quizPing();
       sessionStore.set({
         megaQuiz: {
           phase: 'countdown',

@@ -35,6 +35,8 @@ export default function App() {
       const t = themeById(profileStore.get().theme);
       document.documentElement.style.setProperty('--bg-inner', t.bgInner);
       document.documentElement.style.setProperty('--bg-outer', t.bgOuter);
+      document.documentElement.style.setProperty('--hud-accent', t.hudAccent);
+      document.documentElement.style.setProperty('--hud-border', t.hudBorder);
     };
     apply();
     return profileStore.subscribe(apply);

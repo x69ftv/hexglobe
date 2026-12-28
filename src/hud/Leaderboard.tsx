@@ -36,7 +36,7 @@ export function Leaderboard({ game }: { game: GameController }) {
 
   const counts = game.adapter.countsByCountryId();
   const values = game.adapter.valueByCountryId();
-  const total = game.land.cells.length;
+  const total = game.land.tileCount;
   const claimed = game.adapter.totalClaimed();
 
   const activeRanked = FACTIONS.map((f) => ({
@@ -155,7 +155,7 @@ export function LeaderboardModal({ game }: { game: GameController }) {
   const activeFormations = useStore(sessionStore, (s) => s.activeFormations);
   const counts = game.adapter.countsByCountryId();
   const values = game.adapter.valueByCountryId();
-  const total = game.land.cells.length;
+  const total = game.land.tileCount;
   const activeRanked = FACTIONS.map((f) => ({
     f,
     disp: getDisplayCountry(f.countryId, activeFormations),
