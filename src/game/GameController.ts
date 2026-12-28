@@ -10,6 +10,7 @@ import {
   type FormableTileSet,
 } from '../../shared/formables.js';
 import { sound } from '../audio/soundEngine';
+import { warMusic } from '../audio/warMusic';
 import { GLOBE_RADIUS } from '../globe/geo';
 import type { RGB } from '../lib/color';
 import {
@@ -233,6 +234,7 @@ export class GameController {
       addTokens(ev.bonusTokens);
       profileStore.set((p) => ({ provincesConquered: p.provincesConquered + 1 }));
       sound.chime();
+      warMusic.swell(0.65, 7000);
       this.pushToast(
         `Province Secured: ${ev.provinceName}`,
         `+${ev.bonusTokens} Tokens · +2 Shields on all ${ev.tiles.length} tiles`,
@@ -329,6 +331,7 @@ export class GameController {
     }));
     this.fx?.refreshCountry(cid);
     sound.formationFanfare();
+    warMusic.swell(1.0, 10500);
     this.showGlobalAlert({
       id: alertId++,
       kind: 'formation',

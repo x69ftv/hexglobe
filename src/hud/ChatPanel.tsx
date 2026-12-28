@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { authStore } from '../game/auth';
 import { getDisplayCountry } from '../game/factions';
 import type { GameController } from '../game/GameController';
-import { sessionStore } from '../game/profile';
+import { openExclusiveDrawer, sessionStore } from '../game/profile';
 import { settingsStore } from '../game/settings';
 import { useStore } from '../lib/store';
 import { CountryFlag } from './CountryFlag';
@@ -17,7 +17,7 @@ function relTime(ts: number): string {
   return `${Math.floor(s / 3600)}h`;
 }
 
-export function ChatPanel({ game }: { game: GameController }) {
+export function ChatPanel({ game, mobileHideTrigger = false }: { game: GameController; mobileHideTrigger?: boolean }) {
   const showChat = useStore(settingsStore, (s) => s.showChat);
   const mode = useStore(sessionStore, (s) => s.mode);
   const open = useStore(sessionStore, (s) => s.chatOpen);
@@ -50,9 +50,10 @@ export function ChatPanel({ game }: { game: GameController }) {
   };
 
   if (!open) {
+    if (mobileHideTrigger) return null;
     return (
       <button
-        onClick={() => game.toggleChat()}
+        onClick={() => openExclusiveDrawer('chat')}
         className="glass pointer-events-auto relative flex h-10 items-center gap-2 rounded-full px-3.5 text-[12px] font-medium text-white/85 transition-transform hover:scale-105 hover:text-white active:scale-95"
         aria-label={mode === 'multiplayer' ? 'Open global chat' : 'Open event feed'}
       >

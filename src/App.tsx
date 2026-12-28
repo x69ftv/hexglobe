@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { sound } from './audio/soundEngine';
+import { warMusic } from './audio/warMusic';
 import { themeById } from './game/cosmetics';
 import { GameController } from './game/GameController';
 import { loadLand } from './game/land';
@@ -51,11 +52,20 @@ export default function App() {
     return settingsStore.subscribe(apply);
   }, []);
 
-  // Unlock Web Audio on the first gesture anywhere.
+  // Unlock Web Audio SFX & procedural War Music synchronously inside user gestures (iOS/Android/Desktop).
   useEffect(() => {
-    const unlock = () => sound.unlock();
-    window.addEventListener('pointerdown', unlock, { once: true });
-    return () => window.removeEventListener('pointerdown', unlock);
+    const unlock = () => {
+      sound.unlock();
+      warMusic.unlock();
+    };
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('touchend', unlock, { passive: true });
+    window.addEventListener('click', unlock, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('touchend', unlock);
+      window.removeEventListener('click', unlock);
+    };
   }, []);
 
   if (error) {

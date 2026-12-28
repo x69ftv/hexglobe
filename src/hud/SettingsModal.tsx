@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { sound } from '../audio/soundEngine';
+import { musicStore, warMusic } from '../audio/warMusic';
 import { THEMES } from '../game/cosmetics';
 import { detectDeviceProfile } from '../game/deviceDetect';
 import type { GameController } from '../game/GameController';
@@ -21,6 +22,7 @@ export function SettingsModal({ game }: { game: GameController }) {
   const [tab, setTab] = useState<Tab>('performance');
   const s = useStore(settingsStore, (st) => st);
   const theme = useStore(profileStore, (p) => p.theme);
+  const music = useStore(musicStore, (m) => m);
   const dev = detectDeviceProfile();
 
   const close = () => {
@@ -185,7 +187,9 @@ export function SettingsModal({ game }: { game: GameController }) {
 
           {tab === 'audio' && (
             <>
-              <SliderRow label="Master Volume" value={s.masterVolume} min={0} max={1} step={0.05} format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => { settingsStore.set({ masterVolume: v }); sound.setVolume(v); }} />
+              <ToggleRow label="War Instrumental Music" checked={music.enabled} onChange={(v) => warMusic.setEnabled(v)} />
+              <SliderRow label="Music Volume" value={music.volume} min={0} max={1} step={0.05} format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => warMusic.setVolume(v)} />
+              <SliderRow label="SFX Master Volume" value={s.masterVolume} min={0} max={1} step={0.05} format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => { settingsStore.set({ masterVolume: v }); sound.setVolume(v); }} />
               <ToggleRow label="Tap SFX" checked={s.tapSfx} onChange={(v) => settingsStore.set({ tapSfx: v })} />
               <ToggleRow label="Quest & Empire Chimes" checked={s.questChime} onChange={(v) => settingsStore.set({ questChime: v })} />
             </>

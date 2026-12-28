@@ -49,6 +49,34 @@ body {
   transform: scale(var(--hud-scale));
 }
 
+/* Safe-area inset helpers for notched phones, dynamic islands, and home indicators */
+.safe-top { top: max(10px, env(safe-area-inset-top)); }
+.safe-bottom { bottom: max(10px, env(safe-area-inset-bottom)); }
+.safe-left { left: max(10px, env(safe-area-inset-left)); }
+.safe-right { right: max(10px, env(safe-area-inset-right)); }
+.safe-inset-x {
+  left: max(10px, env(safe-area-inset-left));
+  right: max(10px, env(safe-area-inset-right));
+}
+@media (min-width: 768px) {
+  .safe-top { top: max(18px, env(safe-area-inset-top)); }
+  .safe-bottom { bottom: max(18px, env(safe-area-inset-bottom)); }
+  .safe-left { left: max(18px, env(safe-area-inset-left)); }
+  .safe-right { right: max(18px, env(safe-area-inset-right)); }
+}
+
+/* Mobile HUD applies on narrow screens (<=768px) AND short phone landscape (max-height: 520px). */
+.hud-mobile { display: flex; }
+.hud-mobile-block { display: block; }
+.hud-desktop { display: none; }
+.hud-desktop-flex { display: none; }
+@media (min-width: 769px) and (min-height: 521px) {
+  .hud-mobile { display: none; }
+  .hud-mobile-block { display: none; }
+  .hud-desktop { display: block; }
+  .hud-desktop-flex { display: flex; }
+}
+
 @keyframes bump {
   0% { transform: scale(1); }
   35% { transform: scale(1.28); }

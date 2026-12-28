@@ -42,7 +42,7 @@ const TAP_SLOP_PX = 6;
 const RIPPLE_RADIUS = GLOBE_RADIUS * 1.0034;
 const COUNTRY_BORDER_RADIUS = GLOBE_RADIUS * 1.0028;
 const PROVINCE_BORDER_RADIUS = GLOBE_RADIUS * 1.0024;
-const SHIELD_ICON_RADIUS = GLOBE_RADIUS * 1.012;
+const SHIELD_ICON_RADIUS = GLOBE_RADIUS * 1.008;
 const QUIZ_BEACON_RADIUS = GLOBE_RADIUS * 1.045;
 const AUTO_ROTATE_RESUME_MS = 9000;
 const LIGHT_VIEW = new THREE.Vector3(-0.42, 0.58, 0.69).normalize();
@@ -72,6 +72,8 @@ const SHIELD_ICON_VERT = /* glsl */ `
 attribute vec3 aAnchor;
 attribute float aLevel;
 uniform float uBaseSize;
+uniform float uCameraDist;
+uniform float uGlobeRadius;
 uniform vec3 uCamDir;
 varying vec2 vUv;
 varying float vLevel;
@@ -82,9 +84,13 @@ void main() {
   vLevel = aLevel;
   vec3 dir = normalize(aAnchor);
   float facing = dot(dir, uCamDir);
-  vVis = smoothstep(0.05, 0.22, facing);
+  float horizonFade = smoothstep(0.08, 0.28, facing);
+  // Smoothly fade distant shield badges out at full-globe zoom so the planet stays uncluttered.
+  float zoomFade = 1.0 - smoothstep(uGlobeRadius * 2.05, uGlobeRadius * 3.0, uCameraDist);
+  vVis = horizonFade * zoomFade;
   float camDist = length(cameraPosition - aAnchor);
-  float size = uBaseSize * clamp(camDist / 3.8, 0.45, 1.8) * step(0.5, aLevel) * vVis;
+  float zoomScale = clamp((camDist - uGlobeRadius * 0.1) / (uGlobeRadius * 1.2), 0.45, 1.15);
+  float size = uBaseSize * zoomScale * step(0.5, aLevel) * step(0.02, vVis);
   vec3 right = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
   vec3 up = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
   vec3 worldPos = aAnchor + (right * position.x + up * position.y) * size;
@@ -191,12 +197,12 @@ function buildNumberedShieldAtlas(): THREE.CanvasTexture {
     ctx.closePath();
     ctx.fill();
 
-    // Bold numeric badge
-    ctx.font = '900 54px system-ui, -apple-system, sans-serif';
+    // Bold numeric badge sized for crisp readability at compact province scale.
+    ctx.font = '900 58px system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.lineWidth = 9;
-    ctx.strokeStyle = 'rgba(2, 6, 23, 0.88)';
+    ctx.lineWidth = 12;
+    ctx.strokeStyle = 'rgba(2, 6, 23, 0.94)';
     ctx.strokeText(String(level), 0, 3);
     ctx.fillStyle = '#ffffff';
     ctx.fillText(String(level), 0, 3);
@@ -539,7 +545,10 @@ export class GlobeRenderer {
       fragmentShader: SHIELD_ICON_FRAG,
       uniforms: {
         uShieldAtlas: { value: shieldAtlasTex },
-        uBaseSize: { value: 0.042 * GLOBE_RADIUS },
+        // Compact ~40% size so badges nest neatly inside their province without covering neighbors.
+        uBaseSize: { value: 0.0168 * GLOBE_RADIUS },
+        uCameraDist: { value: GLOBE_RADIUS * 2.15 },
+        uGlobeRadius: { value: GLOBE_RADIUS },
         uCamDir: { value: this.camDir },
       },
       transparent: true,
@@ -684,28 +693,44 @@ export class GlobeRenderer {
     this.texDirty = true;
   }
 
-  /** Updates both shader rim glow AND single-draw-call instanced numbered shield icons. */
+  /** Updates subtle per-tile shader borders AND ONE compact shield badge centered per shielded province. */
   syncShields(shields: Uint8Array): void {
     const n = Math.min(this.opts.land.cells.length, shields.length);
     for (let i = 0; i < n; i++) this.animData[i * 4 + 2] = shields[i];
     this.texDirty = true;
 
-    // Aggregate max shield per province (sorted highest first so strongest shields show under cap).
-    const candidates: { tile: number; level: number }[] = [];
+    const provinces = this.opts.land.provinces;
+    const candidates: { x: number; y: number; z: number; level: number }[] = [];
     for (let p = 0; p < this.provTileLists.length; p++) {
       const tiles = this.provTileLists[p];
       let bestLevel = 0;
-      let bestTile = -1;
+      let shieldedCount = 0;
+      let sumX = 0, sumY = 0, sumZ = 0;
       for (let k = 0; k < tiles.length; k++) {
         const idx = tiles[k];
         const s = shields[idx];
-        if (s > bestLevel) {
-          bestLevel = s;
-          bestTile = idx;
+        if (s > 0) {
+          shieldedCount++;
+          if (s > bestLevel) bestLevel = s;
+          sumX += this.centers[idx * 3];
+          sumY += this.centers[idx * 3 + 1];
+          sumZ += this.centers[idx * 3 + 2];
         }
       }
-      if (bestLevel > 0 && bestTile >= 0) {
-        candidates.push({ tile: bestTile, level: bestLevel });
+      if (bestLevel > 0 && shieldedCount > 0) {
+        const prov = provinces[p];
+        let ax = sumX, ay = sumY, az = sumZ;
+        if (prov && typeof prov.lat === 'number' && typeof prov.lng === 'number') {
+          const v = latLngToVec3(prov.lat, prov.lng, 1) as number[];
+          ax = v[0]; ay = v[1]; az = v[2];
+        }
+        const len = Math.hypot(ax, ay, az) || 1;
+        candidates.push({
+          x: (ax / len) * SHIELD_ICON_RADIUS,
+          y: (ay / len) * SHIELD_ICON_RADIUS,
+          z: (az / len) * SHIELD_ICON_RADIUS,
+          level: bestLevel,
+        });
       }
     }
     if (candidates.length > this.shieldIconCap) {
@@ -716,10 +741,10 @@ export class GlobeRenderer {
     const identity = new THREE.Matrix4();
     const count = candidates.length;
     for (let i = 0; i < count; i++) {
-      const { tile, level } = candidates[i];
-      this.shieldAnchors[i * 3] = this.centers[tile * 3] * SHIELD_ICON_RADIUS;
-      this.shieldAnchors[i * 3 + 1] = this.centers[tile * 3 + 1] * SHIELD_ICON_RADIUS;
-      this.shieldAnchors[i * 3 + 2] = this.centers[tile * 3 + 2] * SHIELD_ICON_RADIUS;
+      const { x, y, z, level } = candidates[i];
+      this.shieldAnchors[i * 3] = x;
+      this.shieldAnchors[i * 3 + 1] = y;
+      this.shieldAnchors[i * 3 + 2] = z;
       this.shieldLevels[i] = level;
       this.shieldMesh.setMatrixAt(i, identity);
     }
@@ -892,6 +917,7 @@ export class GlobeRenderer {
     this.controls.rotateSpeed = THREE.MathUtils.clamp(((dist - GLOBE_RADIUS) / GLOBE_RADIUS) * 0.24, 0.006, 0.65);
     this.controls.update(dt);
     this.camDir.copy(this.camera.position).normalize();
+    this.shieldMat.uniforms.uCameraDist.value = dist;
 
     if (nowMs - this.lastZoomReport > 120) {
       this.lastZoomReport = nowMs;

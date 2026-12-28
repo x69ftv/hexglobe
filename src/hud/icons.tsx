@@ -25,6 +25,7 @@ import {
   Menu,
   MessageSquare,
   MousePointerClick,
+  Music2,
   Play,
   Save,
   Search,
@@ -41,6 +42,7 @@ import {
   Users,
   Volume2,
   VolumeX,
+  VolumeOff,
   X,
   Zap,
   type LucideIcon,
@@ -75,6 +77,8 @@ export const IconShop = wrap(ShoppingBag, 17);
 export const IconBorders = wrap(Map, 17);
 export const IconSound = wrap(Volume2, 17);
 export const IconMute = wrap(VolumeX, 17);
+export const IconMusic = wrap(Music2, 17);
+export const IconMusicOff = wrap(VolumeOff, 17);
 export const IconBots = wrap(Bot, 17);
 export const IconGlobe = wrap(Globe2, 18);
 export const IconPlay = wrap(Play, 15);

@@ -26,9 +26,9 @@ export function QuizOverlay({ game }: { game: GameController }) {
 
   return (
     <>
-      {/* High-contrast pulsing "NEW QUIZ" HUD button (pans camera straight to quiz province) */}
+      {/* High-contrast pulsing "NEW QUIZ" HUD button (desktop; mobile renders inside MobileTopBar) */}
       {solo?.phase === 'ready' && (
-        <div className="pointer-events-auto absolute top-20 left-1/2 -translate-x-1/2">
+        <div className="hud-desktop-flex pointer-events-auto absolute top-20 left-1/2 -translate-x-1/2">
           <button
             onClick={() => {
               game.quizzes.flyToActiveQuizProvince();
@@ -132,9 +132,9 @@ export function QuizOverlay({ game }: { game: GameController }) {
         </div>
       )}
 
-      {/* Server-Wide Mega Quiz: High-contrast pulsing NEW QUIZ banner */}
+      {/* Server-Wide Mega Quiz: High-contrast pulsing NEW QUIZ banner (desktop; mobile renders inside MobileTopBar) */}
       {mega?.phase === 'countdown' && (
-        <div className="pointer-events-auto absolute top-16 left-1/2 -translate-x-1/2">
+        <div className="hud-desktop-flex pointer-events-auto absolute top-16 left-1/2 -translate-x-1/2">
           <div className="flex items-center gap-2.5 rounded-full border-2 border-amber-200 bg-gradient-to-r from-sky-600 to-amber-600 px-4 py-2 shadow-[0_0_32px_rgba(251,191,36,0.45)]">
             <PicQuizBeacon size={22} />
             <span className="text-[12.5px] font-black text-white">

@@ -25,7 +25,7 @@ const ARMED_STYLE: Record<AbilityId, string> = {
   overcharge: 'border-yellow-400/70 bg-yellow-500/25',
 };
 
-export function AbilityDock({ game }: { game: GameController }) {
+export function AbilityDock({ game, compact = false }: { game: GameController; compact?: boolean }) {
   const counts = useStore(economyStore, (s) => s.abilities);
   const armed = useStore(sessionStore, (s) => s.armedAbility);
   const cooldowns = useStore(sessionStore, (s) => s.cooldowns);
@@ -37,7 +37,7 @@ export function AbilityDock({ game }: { game: GameController }) {
   }, []);
 
   return (
-    <div className="glass pointer-events-auto flex items-center gap-1 rounded-2xl p-1">
+    <div className="glass pointer-events-auto flex items-center gap-0.5 rounded-2xl p-1 sm:gap-1">
       {ABILITIES.map((a) => {
         const qty = counts[a.id] ?? 0;
         const cdRem = Math.max(0, Math.ceil(((cooldowns[a.id] ?? 0) - now) / 1000));
@@ -49,7 +49,9 @@ export function AbilityDock({ game }: { game: GameController }) {
             key={a.id}
             onClick={() => game.armAbility(a.id)}
             title={`${a.name} (${stockLabel}) — ${a.shortDesc}`}
-            className={`group relative flex h-11 w-11 flex-col items-center justify-center rounded-xl border transition-all duration-150 active:scale-90 ${
+            className={`group relative flex flex-col items-center justify-center rounded-xl border transition-all duration-150 active:scale-90 ${
+              compact ? 'h-[38px] w-[38px]' : 'h-11 w-11'
+            } ${
               isArmed
                 ? `${ARMED_STYLE[a.id]} scale-105 shadow-lg`
                 : disabled

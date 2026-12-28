@@ -208,14 +208,13 @@ void main() {
   vec3 H = normalize(uLightDir + V);
   c += pow(max(dot(N, H), 0.0), 52.0) * mix(0.015, 0.12, vClaimed) * (1.0 - wall);
 
-  // Hit-based Shield rim glow (0..8 layers): scales smoothly in thickness & intensity.
+  // Subtle thin border highlight on individual shielded tiles (numeric strength lives on the province-center icon).
   if (vClaimed > 0.5 && vShields > 0.5 && wall < 0.5) {
     float lvl = clamp(vShields / 8.0, 0.0, 1.0);
-    float innerEdge = mix(0.86, 0.56, lvl);
-    float rim = smoothstep(innerEdge, 0.985, edge);
-    float pulse = 0.78 + 0.22 * sin(uTime * 3.0 + vUnitPos.y * 12.0);
-    float intensity = mix(0.38, 1.05, lvl) * pulse;
-    c += vec3(0.24, 0.82, 1.0) * (rim * intensity + 0.05 * lvl);
+    float rim = smoothstep(mix(0.91, 0.82, lvl), 0.99, edge);
+    float pulse = 0.85 + 0.15 * sin(uTime * 2.4 + vUnitPos.y * 8.0);
+    vec3 rimCol = mix(vec3(0.32, 0.82, 1.0), vec3(0.98, 0.82, 0.34), smoothstep(0.65, 0.95, lvl));
+    c += rimCol * rim * mix(0.22, 0.46, lvl) * pulse;
   }
 
   // Ability targeting preview tint (1 = Bomb, 2 = Shield, 3 = Spear).

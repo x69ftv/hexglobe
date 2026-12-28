@@ -1,23 +1,26 @@
 import { useState, type ReactNode } from 'react';
 import { sound } from '../audio/soundEngine';
+import { musicStore, warMusic } from '../audio/warMusic';
 import { authStore } from '../game/auth';
 import { economyStore, getActiveMilestones } from '../game/economy';
 import type { GameController } from '../game/GameController';
-import { profileStore, sessionStore } from '../game/profile';
+import { openExclusiveDrawer, profileStore, sessionStore } from '../game/profile';
 import { useStore } from '../lib/store';
-import { IconBorders, IconBots, IconMute, IconSettings, IconShop, IconSound } from './icons';
+import { IconBorders, IconBots, IconMusic, IconMusicOff, IconMute, IconSettings, IconShop, IconSound } from './icons';
 import { PicAccount, PicCrown } from './PictureIcons';
 import { ShopDrawer } from './ShopDrawer';
 
 export function TopControls({ game }: { game: GameController }) {
-  const [shopOpen, setShopOpen] = useState(false);
+  const [musicMenuOpen, setMusicMenuOpen] = useState(false);
   const mode = useStore(sessionStore, (s) => s.mode);
+  const shopOpen = useStore(sessionStore, (s) => s.shopOpen);
   const muted = useStore(profileStore, (s) => s.muted);
   const bots = useStore(profileStore, (s) => s.botsEnabled);
   const borders = useStore(profileStore, (s) => s.bordersVisible);
   const profile = useStore(profileStore, (s) => s);
   const tiers = useStore(economyStore, (s) => s.milestoneTiers);
   const auth = useStore(authStore, (s) => s);
+  const music = useStore(musicStore, (m) => m);
   const unread = getActiveMilestones(profile.totalCaptures, profile.regionsCaptured.length, profile.bestTerritory, tiers).some(
     (m) => m.complete,
   );
@@ -30,7 +33,8 @@ export function TopControls({ game }: { game: GameController }) {
           active={false}
           onClick={() => {
             sound.tick();
-            sessionStore.set({ formationsOpen: true });
+            setMusicMenuOpen(false);
+            openExclusiveDrawer('formations');
           }}
         >
           <PicCrown size={19} />
@@ -40,7 +44,8 @@ export function TopControls({ game }: { game: GameController }) {
           active={!auth.isGuest}
           onClick={() => {
             sound.tick();
-            sessionStore.set({ accountOpen: true });
+            setMusicMenuOpen(false);
+            openExclusiveDrawer('account');
           }}
         >
           <PicAccount size={19} loggedIn={!auth.isGuest} />
@@ -50,7 +55,8 @@ export function TopControls({ game }: { game: GameController }) {
           active={shopOpen}
           onClick={() => {
             sound.tick();
-            setShopOpen((v) => !v);
+            setMusicMenuOpen(false);
+            openExclusiveDrawer('shop');
           }}
         >
           <IconShop />
@@ -62,7 +68,17 @@ export function TopControls({ game }: { game: GameController }) {
           <IconBorders className={borders ? '' : 'text-white/40'} />
         </RoundButton>
         <div className="mx-0.5 h-5 w-px bg-white/10" />
-        <RoundButton label={muted ? 'Unmute' : 'Mute'} active={!muted} onClick={() => game.toggleMute()}>
+        <RoundButton
+          label={music.enabled ? 'War music options' : 'Enable war music'}
+          active={music.enabled}
+          onClick={() => {
+            sound.tick();
+            setMusicMenuOpen((v) => !v);
+          }}
+        >
+          {music.enabled ? <IconMusic className="text-amber-300" /> : <IconMusicOff className="text-white/40" />}
+        </RoundButton>
+        <RoundButton label={muted ? 'Unmute SFX' : 'Mute SFX'} active={!muted} onClick={() => game.toggleMute()}>
           {muted ? <IconMute className="text-white/45" /> : <IconSound />}
         </RoundButton>
         {mode === 'singleplayer' && (
@@ -75,14 +91,46 @@ export function TopControls({ game }: { game: GameController }) {
           active={false}
           onClick={() => {
             sound.tick();
-            sessionStore.set({ settingsOpen: true });
+            setMusicMenuOpen(false);
+            openExclusiveDrawer('settings');
           }}
         >
           <IconSettings />
         </RoundButton>
       </div>
 
-      {shopOpen && <ShopDrawer game={game} />}
+      {musicMenuOpen && (
+        <div className="glass animate-rise pointer-events-auto flex w-[220px] flex-col gap-2.5 rounded-2xl p-3">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-semibold tracking-wider text-amber-200 uppercase">War Music</span>
+            <button
+              onClick={() => { warMusic.toggle(); }}
+              className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-bold transition-colors ${
+                music.enabled ? 'bg-amber-400/20 text-amber-200' : 'bg-white/10 text-white/50'
+              }`}
+            >
+              {music.enabled ? 'ON' : 'OFF'}
+            </button>
+          </div>
+          <div>
+            <div className="mb-1 flex justify-between font-mono text-[10px] text-white/55 tabular-nums">
+              <span>Volume</span>
+              <span>{Math.round(music.volume * 100)}%</span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={music.volume}
+              onChange={(e) => warMusic.setVolume(parseFloat(e.target.value))}
+              className="hex-slider w-full"
+            />
+          </div>
+        </div>
+      )}
+
+      {shopOpen && !musicMenuOpen && <ShopDrawer game={game} />}
     </div>
   );
 }

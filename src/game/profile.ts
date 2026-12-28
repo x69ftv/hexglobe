@@ -179,6 +179,7 @@ export interface Session {
   settingsOpen: boolean;
   formationsOpen: boolean;
   accountOpen: boolean;
+  shopOpen: boolean;
   leaderboardExpanded: boolean;
   fps: number;
   toasts: Toast[];
@@ -221,9 +222,29 @@ export const sessionStore = createStore<Session>({
   settingsOpen: false,
   formationsOpen: false,
   accountOpen: false,
+  shopOpen: false,
   leaderboardExpanded: false,
   fps: 60,
   toasts: [],
   globalAlert: null,
   flyTarget: null,
 });
+
+export type ExclusiveDrawer = 'formations' | 'chat' | 'leaderboard' | 'shop' | 'account' | 'settings' | null;
+
+/** Opens one HUD drawer/modal at a time so mobile & desktop stay clean and uncrowded. */
+export function openExclusiveDrawer(target: ExclusiveDrawer): void {
+  const s = sessionStore.get();
+  const next = (key: Exclude<ExclusiveDrawer, null>, cur: boolean) => (target === key ? !cur : false);
+  sessionStore.set({
+    formationsOpen: next('formations', s.formationsOpen),
+    chatOpen: next('chat', s.chatOpen),
+    chatUnread: target === 'chat' && !s.chatOpen ? 0 : s.chatUnread,
+    chatError: target === 'chat' ? null : s.chatError,
+    leaderboardExpanded: next('leaderboard', s.leaderboardExpanded),
+    shopOpen: next('shop', s.shopOpen),
+    accountOpen: next('account', s.accountOpen),
+    settingsOpen: next('settings', s.settingsOpen),
+    pauseOpen: false,
+  });
+}
